@@ -1,0 +1,10 @@
+fastapi
+uvicorn
+python-multipart
+requests
+numpy
+opencv-python-headless
+pillow
+imageio-ffmpeg
+streamlink
+rapidocr-onnxruntime

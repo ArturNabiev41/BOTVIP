@@ -1,0 +1,438 @@
+"""Бот подписок: оплата Telegram Stars, учёт срока, напоминания.
+Подписчики хранятся в приватном GitHub Gist (файл subscribers.json), watcher читает их оттуда.
+
+Переменные окружения:
+  BOT_TOKEN    токен бота (тот же, что у watcher)
+  CHAT_IDS     бесплатные ID через запятую; ПЕРВЫЙ = админ
+  GIST_ID      id приватного Gist с файлом subscribers.json (содержимое: {})
+  GIST_TOKEN   токен GitHub с правом gist
+  PRICE_STARS  цена за период в Stars (по умолчанию 150)
+  DAYS         длина периода в днях (по умолчанию 30)
+  CRYPTO_TOKEN токен приложения Crypto Pay из @CryptoBot (необязательно; включает оплату криптой)
+  PRICE_RUB    цена в рублях для оплаты криптой (по умолчанию 249)
+  CRYPTO_HOST  адрес Crypto Pay API (по умолчанию https://pay.crypt.bot)
+"""
+import os, sys, json, time, threading, html, traceback
+from datetime import datetime, timezone, timedelta
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import requests
+
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
+FREE_IDS = [c.strip() for c in os.environ.get("CHAT_IDS", "").split(",") if c.strip()]
+ADMIN_ID = FREE_IDS[0] if FREE_IDS else ""
+GIST_ID = os.environ.get("GIST_ID", "")
+GIST_TOKEN = os.environ.get("GIST_TOKEN", "")
+PRICE = int(os.environ.get("PRICE_STARS", "150"))
+DAYS = int(os.environ.get("DAYS", "30"))
+PORT = int(os.environ.get("PORT", "7860"))
+CRYPTO_TOKEN = os.environ.get("CRYPTO_TOKEN", "")
+PRICE_RUB = os.environ.get("PRICE_RUB", "249")
+CRYPTO_HOST = os.environ.get("CRYPTO_HOST", "https://pay.crypt.bot").rstrip("/")
+FILE = "subscribers.json"
+API = f"https://api.telegram.org/bot{BOT_TOKEN}"
+GH = {"Authorization": f"Bearer {GIST_TOKEN}", "Accept": "application/vnd.github+json"}
+MSK = timezone(timedelta(hours=3))
+S = requests.Session()
+
+
+def log(*a):
+    print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+
+def fmt(ts):
+    return datetime.fromtimestamp(ts, MSK).strftime("%d.%m.%Y %H:%M МСК")
+
+
+# ---------------- хранилище (Gist) ----------------
+class Store:
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.data = {"users": {}, "charges": {}, "crypto_pending": {}}
+        self.dirty = False
+
+    def load(self):
+        r = requests.get(f"https://api.github.com/gists/{GIST_ID}", headers=GH, timeout=20)
+        r.raise_for_status()
+        f = r.json()["files"].get(FILE)
+        if not f:
+            raise RuntimeError(f"В Gist нет файла {FILE}")
+        txt = requests.get(f["raw_url"], headers=GH, timeout=20).text if f.get("truncated") else f["content"]
+        d = json.loads(txt or "{}")
+        d.setdefault("users", {})
+        d.setdefault("charges", {})
+        d.setdefault("crypto_pending", {})
+        self.data = d
+
+    def _push(self):
+        with self.lock:
+            payload = json.dumps(self.data, ensure_ascii=False, indent=1)
+        r = requests.patch(f"https://api.github.com/gists/{GIST_ID}", headers=GH, timeout=20,
+                           json={"files": {FILE: {"content": payload}}})
+        r.raise_for_status()
+
+    def touch(self):
+        """Сохранить сразу; если не вышло, повторит фоновый поток."""
+        self.dirty = True
+        try:
+            self._push()
+            self.dirty = False
+        except Exception as e:
+            log("Gist: не сохранилось, повторю:", type(e).__name__)
+
+    def flusher(self):
+        while True:
+            time.sleep(30)
+            if self.dirty:
+                try:
+                    self._push()
+                    self.dirty = False
+                except Exception as e:
+                    log("Gist: повтор не удался:", type(e).__name__)
+
+
+store = Store()
+
+
+def user(uid):
+    return store.data["users"].setdefault(str(uid), {"until": 0})
+
+
+def is_active(uid):
+    return store.data["users"].get(str(uid), {}).get("until", 0) > time.time()
+
+
+# ---------------- Telegram ----------------
+def tg(method, **p):
+    for k, v in list(p.items()):
+        if isinstance(v, (dict, list)):
+            p[k] = json.dumps(v, ensure_ascii=False)
+    try:
+        r = S.post(f"{API}/{method}", data=p, timeout=65)
+        j = r.json()
+    except Exception as e:
+        log(f"tg {method}: {type(e).__name__}")
+        return {"ok": False}
+    if not j.get("ok"):
+        log(f"tg {method}: {j.get('description')}")
+    return j
+
+
+def send(chat, text, kb=None):
+    p = {"chat_id": chat, "text": text, "parse_mode": "HTML", "disable_web_page_preview": True}
+    if kb:
+        p["reply_markup"] = {"inline_keyboard": kb}
+    return tg("sendMessage", **p)
+
+
+def pay_kb(status=True):
+    kb = [[{"text": f"⭐ Оплатить {PRICE} Stars — {DAYS} дн.", "callback_data": "pay"}]]
+    if CRYPTO_TOKEN:
+        kb.append([{"text": f"₿ Оплатить {PRICE_RUB} ₽ криптой — {DAYS} дн.", "callback_data": "paycrypto"}])
+    if status:
+        kb.append([{"text": "📅 Моя подписка", "callback_data": "status"}])
+    return kb
+
+
+def status_text(uid):
+    if str(uid) in FREE_IDS:
+        return "✅ У тебя бесплатный доступ без ограничений."
+    u = store.data["users"].get(str(uid))
+    if u and u.get("until", 0) > time.time():
+        return f"✅ Подписка активна до <b>{fmt(u['until'])}</b>."
+    if u and u.get("until", 0):
+        return f"❌ Подписка закончилась {fmt(u['until'])}."
+    return "❌ Подписки нет."
+
+
+def send_invoice(uid):
+    tg("sendInvoice", chat_id=uid, title=f"Подписка на {DAYS} дней",
+       description=f"Коды купонов в Telegram во время стримов. Срок: {DAYS} дней. "
+                   "Если подписка уже есть, срок продлится.",
+       payload=f"sub:{uid}:{int(time.time())}", currency="XTR",
+       prices=[{"label": f"{DAYS} дней", "amount": PRICE}])
+
+
+def start_text():
+    t = ("👋 Привет! Этот бот присылает коды купонов со стримов сразу, как они появляются.\n\n"
+         f"Подписка на {DAYS} дней:\n• <b>{PRICE} ⭐</b> звёздами Telegram")
+    if CRYPTO_TOKEN:
+        t += f"\n• <b>{PRICE_RUB} ₽</b> криптой (USDT, TON и др., по текущему курсу)"
+    return t + "\nКоды приходят во время стримов."
+
+
+# ---------------- обработчики ----------------
+def credit(uid, key, info, frm=None):
+    """Продлевает подписку. Возвращает новый срок или None, если этот платёж уже учтён."""
+    uid = str(uid)
+    with store.lock:
+        if key in store.data["charges"]:
+            return None
+        u = user(uid)
+        u["until"] = max(time.time(), u.get("until", 0)) + DAYS * 86400
+        if frm:
+            u["name"] = frm.get("first_name", u.get("name", ""))
+            u["username"] = frm.get("username", u.get("username", ""))
+        u.pop("reminded", None)
+        u.pop("expired_notified", None)
+        store.data["charges"][key] = {**info, "user": uid, "ts": int(time.time())}
+        until = u["until"]
+    store.touch()
+    return until
+
+
+def notify_paid(uid, until, summary, key):
+    send(uid, f"✅ Оплата получена! Подписка активна до <b>{fmt(until)}</b>.\n"
+              "Коды будут приходить сюда во время стримов.")
+    if ADMIN_ID:
+        u = store.data["users"].get(str(uid), {})
+        who = f"@{u['username']}" if u.get("username") else html.escape(u.get("name", ""))
+        send(ADMIN_ID, f"💰 Оплата {summary} от {who} (<code>{uid}</code>)\n"
+                       f"До {fmt(until)}\nID платежа: <code>{key}</code>")
+
+
+def on_paid(m):
+    uid = str(m["from"]["id"])
+    sp = m["successful_payment"]
+    charge = sp["telegram_payment_charge_id"]
+    if not sp.get("invoice_payload", "").startswith(f"sub:{uid}:"):
+        log("Платёж с чужим payload, пропускаю:", charge)
+        return
+    until = credit(uid, charge, {"kind": "stars", "stars": sp["total_amount"]}, m["from"])
+    if until:
+        notify_paid(uid, until, f"{sp['total_amount']} ⭐", charge)
+
+
+# ---------------- оплата криптой (Crypto Pay / @CryptoBot) ----------------
+def crypto_call(method, **params):
+    try:
+        r = S.post(f"{CRYPTO_HOST}/api/{method}", json=params, timeout=30,
+                   headers={"Crypto-Pay-API-Token": CRYPTO_TOKEN})
+        j = r.json()
+    except Exception as e:
+        log(f"crypto {method}: {type(e).__name__}")
+        return None
+    if not j.get("ok"):
+        log(f"crypto {method}: {j.get('error')}")
+        return None
+    return j["result"]
+
+
+def send_crypto_invoice(uid, frm=None):
+    inv = crypto_call("createInvoice", currency_type="fiat", fiat="RUB", amount=str(PRICE_RUB),
+                      accepted_assets="USDT,TON,USDC,TRX,BTC,ETH,LTC",
+                      description=f"Подписка на {DAYS} дней", payload=f"sub:{uid}",
+                      expires_in=3600, allow_comments=False, allow_anonymous=False)
+    if not inv:
+        return send(uid, "Не получилось создать счёт, попробуй чуть позже или оплати звёздами.")
+    with store.lock:
+        store.data["crypto_pending"][str(inv["invoice_id"])] = {
+            "user": str(uid), "ts": int(time.time()),
+            "name": (frm or {}).get("first_name", ""), "username": (frm or {}).get("username", "")}
+    store.touch()
+    url = inv.get("bot_invoice_url") or inv.get("pay_url")
+    send(uid, f"Счёт на <b>{PRICE_RUB} ₽</b> создан. Выбери монету и оплати в течение часа. "
+              "Доступ включится сам, как только платёж пройдёт.",
+         [[{"text": "Оплатить в CryptoBot", "url": url}]])
+
+
+def crypto_poller():
+    while True:
+        time.sleep(10)
+        try:
+            pend = dict(store.data["crypto_pending"])
+            if not pend:
+                continue
+            res = crypto_call("getInvoices", invoice_ids=",".join(pend))
+            items = res.get("items", []) if isinstance(res, dict) else (res or [])
+            changed = False
+            for it in items:
+                iid = str(it["invoice_id"])
+                p = pend.get(iid)
+                if not p:
+                    continue
+                if it["status"] == "paid":
+                    until = credit(p["user"], f"crypto:{iid}",
+                                   {"kind": "crypto", "rub": PRICE_RUB,
+                                    "paid": f"{it.get('paid_amount', '?')} {it.get('paid_asset', '')}".strip()},
+                                   {"first_name": p.get("name", ""), "username": p.get("username", "")})
+                    if until:
+                        notify_paid(p["user"], until,
+                                    f"{PRICE_RUB} ₽ ({it.get('paid_amount', '?')} {it.get('paid_asset', '')})",
+                                    f"crypto:{iid}")
+                    store.data["crypto_pending"].pop(iid, None)
+                    changed = True
+                elif it["status"] == "expired":
+                    store.data["crypto_pending"].pop(iid, None)
+                    changed = True
+            for iid, p in pend.items():   # совсем старые счета выбрасываем
+                if time.time() - p["ts"] > 2 * 86400:
+                    store.data["crypto_pending"].pop(iid, None)
+                    changed = True
+            if changed:
+                store.touch()
+        except Exception:
+            log("crypto_poller:", traceback.format_exc())
+
+
+def admin_cmd(cmd, args):
+    if cmd == "/grant" and args:
+        uid = args[0]
+        days = int(args[1]) if len(args) > 1 else DAYS
+        with store.lock:
+            u = user(uid)
+            u["until"] = max(time.time(), u.get("until", 0)) + days * 86400
+            until = u["until"]
+        store.touch()
+        send(ADMIN_ID, f"Выдано {days} дн. для <code>{uid}</code>, до {fmt(until)}")
+        send(uid, f"🎁 Тебе открыт доступ до <b>{fmt(until)}</b>.")
+    elif cmd == "/revoke" and args:
+        with store.lock:
+            u = store.data["users"].get(args[0])
+            if u:
+                u["until"] = 0
+        store.touch()
+        send(ADMIN_ID, f"Доступ для <code>{args[0]}</code> отключён.")
+    elif cmd == "/refund" and len(args) >= 2:
+        j = tg("refundStarPayment", user_id=args[0], telegram_payment_charge_id=args[1])
+        if j.get("ok"):
+            with store.lock:
+                u = store.data["users"].get(args[0])
+                if u:
+                    new_until = u.get("until", 0) - DAYS * 86400
+                    u["until"] = new_until if new_until > time.time() else 0
+            store.touch()
+            send(ADMIN_ID, "Звёзды возвращены, срок уменьшен.")
+        else:
+            send(ADMIN_ID, "Не получилось вернуть: " + html.escape(str(j.get("description"))))
+    elif cmd == "/list":
+        now = time.time()
+        rows = [(u["until"], uid, u) for uid, u in store.data["users"].items() if u.get("until", 0) > now]
+        rows.sort()
+        lines = [f"Активных: {len(rows)}"] + [
+            f"<code>{uid}</code> {('@' + u['username']) if u.get('username') else html.escape(u.get('name', ''))} — до {fmt(t)}"
+            for t, uid, u in rows]
+        text = "\n".join(lines)
+        for i in range(0, len(text), 3800):
+            send(ADMIN_ID, text[i:i + 3800])
+    elif cmd == "/stats":
+        now = time.time()
+        ch = store.data["charges"].values()
+        total = sum(c.get("stars", 0) for c in ch)
+        crypto_n = sum(1 for c in ch if c.get("kind") == "crypto")
+        act = sum(1 for u in store.data["users"].values() if u.get("until", 0) > now)
+        send(ADMIN_ID, f"Активных подписчиков: {act}\nПлатежей: {len(store.data['charges'])} (криптой: {crypto_n}, ≈{crypto_n * int(float(PRICE_RUB))} ₽)\nВсего звёзд: {total} ⭐")
+    else:
+        send(ADMIN_ID, "Команды админа:\n/grant ID [дней]\n/revoke ID\n/refund ID ID_платежа\n/list\n/stats")
+
+
+def on_message(m):
+    if m["chat"]["type"] != "private":
+        return
+    if "successful_payment" in m:
+        return on_paid(m)
+    uid = str(m["from"]["id"])
+    parts = (m.get("text") or "").split()
+    if not parts:
+        return
+    cmd, args = parts[0].split("@")[0].lower(), parts[1:]
+    if uid == ADMIN_ID and cmd in ("/grant", "/revoke", "/refund", "/list", "/stats", "/admin"):
+        return admin_cmd(cmd, args)
+    if cmd == "/pay":
+        return send(uid, "Выбери способ оплаты:", pay_kb(False))
+    if cmd == "/status":
+        return send(uid, status_text(uid), None if str(uid) in FREE_IDS else pay_kb(False))
+    send(uid, start_text() + "\n\n" + status_text(uid), None if uid in FREE_IDS else pay_kb())
+
+
+def on_callback(c):
+    uid = str(c["from"]["id"])
+    tg("answerCallbackQuery", callback_query_id=c["id"])
+    if c.get("data") == "pay":
+        send_invoice(uid)
+    elif c.get("data") == "paycrypto" and CRYPTO_TOKEN:
+        send_crypto_invoice(uid, c["from"])
+    elif c.get("data") == "status":
+        send(uid, status_text(uid), pay_kb(False))
+
+
+def on_precheckout(q):
+    ok = q.get("invoice_payload", "").startswith(f"sub:{q['from']['id']}:") and q.get("currency") == "XTR"
+    if ok:
+        tg("answerPreCheckoutQuery", pre_checkout_query_id=q["id"], ok="true")
+    else:
+        tg("answerPreCheckoutQuery", pre_checkout_query_id=q["id"], ok="false",
+           error_message="Не удалось создать платёж, нажми «Оплатить» ещё раз")
+
+
+def reminders():
+    while True:
+        time.sleep(3600)
+        try:
+            now, changed = time.time(), False
+            for uid, u in list(store.data["users"].items()):
+                until = u.get("until", 0)
+                if not until:
+                    continue
+                if now < until < now + 2 * 86400 and u.get("reminded") != until:
+                    send(uid, f"⏰ Подписка заканчивается {fmt(until)}. Продли, чтобы не пропустить коды.", pay_kb(False))
+                    u["reminded"], changed = until, True
+                elif until <= now and u.get("expired_notified") != until:
+                    send(uid, "Подписка закончилась. Чтобы снова получать коды, оплати её.", pay_kb(False))
+                    u["expired_notified"], changed = until, True
+            if changed:
+                store.touch()
+        except Exception:
+            log("reminders:", traceback.format_exc())
+
+
+# ---------------- служебное ----------------
+class Health(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"ok")
+
+    def log_message(self, *a):
+        pass
+
+
+def main():
+    miss = [n for n, v in [("BOT_TOKEN", BOT_TOKEN), ("CHAT_IDS", ADMIN_ID), ("GIST_ID", GIST_ID),
+                           ("GIST_TOKEN", GIST_TOKEN)] if not v]
+    if miss:
+        sys.exit("Не заданы переменные: " + ", ".join(miss))
+    store.load()
+    log(f"Подписчиков в базе: {len(store.data['users'])}")
+    threading.Thread(target=lambda: HTTPServer(("0.0.0.0", PORT), Health).serve_forever(), daemon=True).start()
+    threading.Thread(target=store.flusher, daemon=True).start()
+    threading.Thread(target=reminders, daemon=True).start()
+    if CRYPTO_TOKEN:
+        me = crypto_call("getMe")
+        log("CryptoBot подключён:" if me else "CryptoBot: токен не принят, проверь CRYPTO_TOKEN/CRYPTO_HOST", me or "")
+        threading.Thread(target=crypto_poller, daemon=True).start()
+    tg("deleteWebhook")
+    offset, fails = 0, 0
+    log("Бот подписок запущен")
+    while True:
+        j = tg("getUpdates", offset=offset, timeout=50,
+               allowed_updates=["message", "callback_query", "pre_checkout_query"])
+        if not j.get("ok"):
+            fails += 1
+            time.sleep(min(30, 2 * fails))
+            continue
+        fails = 0
+        for up in j["result"]:
+            offset = up["update_id"] + 1
+            try:
+                if "pre_checkout_query" in up:
+                    on_precheckout(up["pre_checkout_query"])
+                elif "callback_query" in up:
+                    on_callback(up["callback_query"])
+                elif "message" in up:
+                    on_message(up["message"])
+            except Exception:
+                log("ошибка обработчика:", traceback.format_exc())
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,81 @@
+name: watch
+
+on:
+  schedule:
+    # Время в UTC (МСК = UTC+3). GitHub может запускать с опозданием до 10-30 мин, поэтому старт с запасом.
+    - cron: "30 14 * * 4"   # чт 17:30 МСК (стрим в 18:00, до ~21:00)
+    - cron: "30 10 * * 0"   # вс 13:30 МСК (стрим в 14:00, до ~16:00)
+  workflow_dispatch:
+    inputs:
+      stream_url:
+        description: Ссылка на стрим (пусто = взять из переменной STREAM_URL)
+        required: false
+      deadline:
+        description: Служебное, не заполнять (unix-время конца смены)
+        required: false
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: watcher
+  cancel-in-progress: true
+
+env:
+  WINDOW_HOURS: "5"       # макс. часов работы за смену (чт до ~22:30 МСК, вс до ~18:30 МСК); раньше выключится сам, когда стрим кончится
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 358
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq fonts-crosextra-carlito
+          pip install -r requirements.txt
+
+      - name: Скрыть ID в логах
+        env:
+          CHAT_IDS: ${{ secrets.CHAT_IDS }}
+        run: |
+          for i in ${CHAT_IDS//,/ }; do echo "::add-mask::$i"; done
+
+      - name: Параметры смены
+        id: cfg
+        run: |
+          URL="${{ inputs.stream_url || vars.STREAM_URL }}"
+          if [ -z "$URL" ]; then echo "Нет ссылки: задай переменную STREAM_URL (Settings → Variables)"; exit 1; fi
+          DL="${{ inputs.deadline }}"
+          if [ -z "$DL" ]; then DL=$(( $(date +%s) + WINDOW_HOURS * 3600 )); fi
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
+          echo "deadline=$DL" >> "$GITHUB_OUTPUT"
+
+      - name: Слежу (до 5 ч 50 мин за запуск)
+        id: watch
+        shell: bash {0}
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_IDS: ${{ secrets.CHAT_IDS }}
+          CPU_CORES: "4"
+          GIST_ID: ${{ secrets.GIST_ID }}
+          GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
+          DEADLINE: ${{ steps.cfg.outputs.deadline }}
+        run: |
+          timeout 21000 python -u watcher.py "${{ steps.cfg.outputs.url }}" 2>&1 \
+            | grep --line-buffered -v -e "НАЙДЕН" -e "УТОЧНЕНИЕ" -e "код="
+          echo "rc=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
+
+      - name: Продолжить в новом запуске, если смена ещё идёт
+        # 124 = упёрлись в лимит 6 часов; 0 = бот сам закончил (стрим кончился или вышло время)
+        if: ${{ steps.watch.outputs.rc == '124' && !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$(date +%s)" -lt "${{ steps.cfg.outputs.deadline }}" ]; then
+            gh workflow run watch.yml -f stream_url="${{ steps.cfg.outputs.url }}" -f deadline="${{ steps.cfg.outputs.deadline }}"
+          fi
