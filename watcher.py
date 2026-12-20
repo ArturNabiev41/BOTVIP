@@ -44,7 +44,7 @@ SLOW = 2.0           # дальше, пока плашка висит, чита�
 
 VOLUME = 0.12
 SEND_SCREENSHOT = True
-DELETE_AFTER = 180
+DELETE_AFTER = 180   # сообщения с кодом удаляются через 3 минуты
 REFINE = 2.5
 SAME = 0.75
 TG_LOG = True
@@ -268,6 +268,17 @@ def report_error(chat_id, label, reason):
 
 
 # ---------- Телеграм: отправка ----------
+SITE_URL = os.environ.get("SITE_URL") or "https://case-battle.cl/"   # актуальный адрес сайта (можно задать переменной SITE_URL)
+
+
+def with_site(data):
+    """Добавляет под сообщение кнопку со ссылкой на сайт."""
+    d = dict(data)
+    if SITE_URL:
+        d["reply_markup"] = json.dumps({"inline_keyboard": [[{"text": "🎮 Открыть Case-Battle", "url": SITE_URL}]]})
+    return d
+
+
 def schedule_delete(chat_id, resp):
     """Планирует удаление сообщения, которое только что отправил бот."""
     if not DELETE_AFTER:
@@ -320,9 +331,9 @@ def send_one(chat_id, method, data, files, label):
 def broadcast(method, data, files=None, label="", fallback=None):
     """Рассылка всем ID параллельно. Если фото не ушло (не из-за ID), шлём текстом."""
     def work(cid):
-        ok, fatal = send_one(cid, method, data, files, label)
+        ok, fatal = send_one(cid, method, with_site(data), files, label)
         if not ok and not fatal and fallback:
-            send_one(cid, "sendMessage", {"text": fallback, "parse_mode": "Markdown"},
+            send_one(cid, "sendMessage", with_site({"text": fallback, "parse_mode": "Markdown"}),
                      None, label + " (текстом)")
 
     for cid in recipients():
