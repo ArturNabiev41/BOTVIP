@@ -44,7 +44,7 @@ SLOW = 2.0           # дальше, пока плашка висит, чита�
 
 VOLUME = 0.12
 SEND_SCREENSHOT = True
-DELETE_AFTER = 60
+DELETE_AFTER = 180
 REFINE = 2.5
 SAME = 0.75
 TG_LOG = True
