@@ -10,6 +10,7 @@
   DAYS         длина периода в днях (по умолчанию 30)
   CRYPTO_TOKEN токен приложения Crypto Pay из @CryptoBot (необязательно; включает оплату криптой)
   PRICE_RUB    цена в рублях для оплаты криптой (по умолчанию 249)
+  KASPI_PHONE, PRICE_KZT, KASPI_NAME   оплата переводом на Kaspi (для Казахстана), ручное подтверждение
   CRYPTO_HOST  адрес Crypto Pay API (по умолчанию https://pay.crypt.bot)
 """
 import os, sys, json, time, threading, html, traceback
@@ -28,6 +29,10 @@ PORT = int(os.environ.get("PORT", "7860"))
 CRYPTO_TOKEN = os.environ.get("CRYPTO_TOKEN", "")
 PRICE_RUB = os.environ.get("PRICE_RUB", "249")
 CRYPTO_HOST = os.environ.get("CRYPTO_HOST", "https://pay.crypt.bot").rstrip("/")
+KASPI_PHONE = os.environ.get("KASPI_PHONE", "")   # номер Kaspi для переводов (включает оплату через Kaspi)
+KASPI_NAME = os.environ.get("KASPI_NAME", "")     # имя получателя, как оно видно в Kaspi (для сверки)
+PRICE_KZT = os.environ.get("PRICE_KZT", "")       # цена в тенге
+KASPI_ON = bool(KASPI_PHONE and PRICE_KZT)
 FILE = "subscribers.json"
 API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 GH = {"Authorization": f"Bearer {GIST_TOKEN}", "Accept": "application/vnd.github+json"}
@@ -47,7 +52,7 @@ def fmt(ts):
 class Store:
     def __init__(self):
         self.lock = threading.RLock()
-        self.data = {"users": {}, "charges": {}, "crypto_pending": {}}
+        self.data = {"users": {}, "charges": {}, "crypto_pending": {}, "kaspi_pending": {}, "kaspi_seq": 0}
         self.dirty = False
 
     def load(self):
@@ -61,6 +66,8 @@ class Store:
         d.setdefault("users", {})
         d.setdefault("charges", {})
         d.setdefault("crypto_pending", {})
+        d.setdefault("kaspi_pending", {})
+        d.setdefault("kaspi_seq", 0)
         self.data = d
 
     def _push(self):
@@ -128,6 +135,8 @@ def pay_kb(status=True):
     kb = [[{"text": f"⭐ Оплатить {PRICE} Stars — {DAYS} дн.", "callback_data": "pay"}]]
     if CRYPTO_TOKEN:
         kb.append([{"text": f"₿ Оплатить {PRICE_RUB} ₽ криптой — {DAYS} дн.", "callback_data": "paycrypto"}])
+    if KASPI_ON:
+        kb.append([{"text": f"🟥 Kaspi (Казахстан) — {PRICE_KZT} ₸", "callback_data": "paykaspi"}])
     if status:
         kb.append([{"text": "📅 Моя подписка", "callback_data": "status"}])
     return kb
@@ -178,6 +187,8 @@ def start_text():
          f"Подписка на {DAYS} дней:\n• <b>{PRICE} ⭐</b> звёздами Telegram")
     if CRYPTO_TOKEN:
         t += f"\n• <b>{PRICE_RUB} ₽</b> криптой (USDT, TON и др., по текущему курсу)"
+    if KASPI_ON:
+        t += f"\n• <b>{PRICE_KZT} ₸</b> переводом на Kaspi (для Казахстана)"
     return t + "\nКоды приходят во время стримов. Сообщения с кодом удаляются через 3 минуты."
 
 
@@ -295,6 +306,63 @@ def crypto_poller():
             log("crypto_poller:", traceback.format_exc())
 
 
+# ---------------- оплата переводом на Kaspi (ручное подтверждение) ----------------
+kaspi_wait = {}   # uid -> время, когда человек запросил реквизиты (ждём скриншот чека)
+
+
+def kaspi_instructions(uid):
+    kaspi_wait[str(uid)] = time.time()
+    name = f" ({html.escape(KASPI_NAME)})" if KASPI_NAME else ""
+    send(uid, f"Оплата переводом на Kaspi (работает для плательщиков из Казахстана).\n\n"
+              f"1. Переведи <b>{PRICE_KZT} ₸</b> на Kaspi: <code>{html.escape(KASPI_PHONE)}</code>{name}\n"
+              f"2. В комментарии к переводу напиши свой ID: <code>{uid}</code>\n"
+              "3. Пришли сюда скриншот чека (фото).\n\n"
+              f"После проверки доступ включится на {DAYS} дней.")
+
+
+def on_kaspi_photo(m):
+    """Скриншот чека от человека: пересылаем админу с кнопками подтвердить/отклонить."""
+    uid = str(m["from"]["id"])
+    if not KASPI_ON or not ADMIN_ID:
+        return
+    if any(p["user"] == uid for p in store.data["kaspi_pending"].values()):
+        return send(uid, "Твоя заявка уже на проверке, подожди немного.")
+    if time.time() - kaspi_wait.get(uid, 0) > 86400:
+        return
+    with store.lock:
+        store.data["kaspi_seq"] += 1
+        req = str(store.data["kaspi_seq"])
+        store.data["kaspi_pending"][req] = {"user": uid, "ts": int(time.time()),
+                                            "name": m["from"].get("first_name", ""),
+                                            "username": m["from"].get("username", "")}
+    store.touch()
+    kaspi_wait.pop(uid, None)
+    tg("forwardMessage", chat_id=ADMIN_ID, from_chat_id=m["chat"]["id"], message_id=m["message_id"])
+    who = f"@{m['from']['username']}" if m["from"].get("username") else html.escape(m["from"].get("first_name", ""))
+    send(ADMIN_ID, f"🟥 Kaspi: {PRICE_KZT} ₸ от {who} (<code>{uid}</code>)\n"
+                   f"Сверь перевод в приложении Kaspi: сумма и комментарий <code>{uid}</code>.",
+         [[{"text": "✅ Подтвердить", "callback_data": f"kok:{req}"},
+           {"text": "❌ Отклонить", "callback_data": f"kno:{req}"}]])
+    send(uid, "Чек получен, проверяю. Обычно это занимает недолго.")
+
+
+def kaspi_decide(req, ok):
+    with store.lock:
+        p = store.data["kaspi_pending"].pop(req, None)
+    if not p:
+        return send(ADMIN_ID, "Эта заявка уже обработана.")
+    uid = p["user"]
+    if not ok:
+        store.touch()
+        send(ADMIN_ID, f"Заявка <code>{uid}</code> отклонена.")
+        return send(uid, "Платёж не подтверждён. Если это ошибка, напиши администратору.")
+    until = credit(uid, f"kaspi:{req}", {"kind": "kaspi", "kzt": PRICE_KZT},
+                   {"first_name": p.get("name", ""), "username": p.get("username", "")})
+    if not until:
+        return
+    notify_paid(uid, until, f"{PRICE_KZT} ₸ (Kaspi)", f"kaspi:{req}")
+
+
 def admin_cmd(cmd, args):
     if cmd == "/grant" and args:
         uid = args[0]
@@ -340,8 +408,9 @@ def admin_cmd(cmd, args):
         ch = store.data["charges"].values()
         total = sum(c.get("stars", 0) for c in ch)
         crypto_n = sum(1 for c in ch if c.get("kind") == "crypto")
+        kaspi_n = sum(1 for c in ch if c.get("kind") == "kaspi")
         act = sum(1 for u in store.data["users"].values() if u.get("until", 0) > now)
-        send(ADMIN_ID, f"Активных подписчиков: {act}\nПлатежей: {len(store.data['charges'])} (криптой: {crypto_n}, ≈{crypto_n * int(float(PRICE_RUB))} ₽)\nВсего звёзд: {total} ⭐")
+        send(ADMIN_ID, f"Активных подписчиков: {act}\nПлатежей: {len(store.data['charges'])} (криптой: {crypto_n}, ≈{crypto_n * int(float(PRICE_RUB))} ₽; Kaspi: {kaspi_n})\nВсего звёзд: {total} ⭐")
     else:
         send(ADMIN_ID, "Команды админа:\n/grant ID [дней]\n/revoke ID\n/refund ID ID_платежа\n/list\n/stats")
 
@@ -352,6 +421,8 @@ def on_message(m):
     if "successful_payment" in m:
         return on_paid(m)
     uid = str(m["from"]["id"])
+    if m.get("photo") or (m.get("document") and str(m["document"].get("mime_type", "")).startswith("image/")):
+        return on_kaspi_photo(m)
     parts = (m.get("text") or "").split()
     if not parts:
         return
@@ -372,6 +443,10 @@ def on_callback(c):
     tg("answerCallbackQuery", callback_query_id=c["id"])
     if c.get("data") == "pay":
         send_invoice(uid)
+    elif c.get("data") == "paykaspi" and KASPI_ON:
+        kaspi_instructions(uid)
+    elif uid == ADMIN_ID and str(c.get("data", "")).startswith(("kok:", "kno:")):
+        kaspi_decide(c["data"][4:], c["data"].startswith("kok:"))
     elif c.get("data") == "paycrypto" and CRYPTO_TOKEN:
         send_crypto_invoice(uid, c["from"])
     elif c.get("data") == "status":
