@@ -198,10 +198,16 @@ GIST_TOKEN = os.environ.get("GIST_TOKEN", "")
 PAID_IDS = set()
 
 
+_paid_first = True
+
+
 def refresh_paid():
     """Читает список оплативших. Если Gist недоступен, остаётся прежний список."""
-    global PAID_IDS
+    global PAID_IDS, _paid_first
+    first, _paid_first = _paid_first, False
     if not (GIST_ID and GIST_TOKEN):
+        if first:
+            print("Платные подписчики: GIST_ID / GIST_TOKEN не переданы, работаю только с CHAT_IDS")
         return
     try:
         h = {"Authorization": f"Bearer {GIST_TOKEN}", "Accept": "application/vnd.github+json"}
@@ -209,6 +215,8 @@ def refresh_paid():
         r.raise_for_status()
         f = r.json()["files"].get("subscribers.json")
         if not f:
+            if first:
+                print("Платные подписчики: в Gist нет файла subscribers.json")
             return
         txt = requests.get(f["raw_url"], headers=h, timeout=20).text if f.get("truncated") else f["content"]
         users = json.loads(txt or "{}").get("users", {})
@@ -216,11 +224,11 @@ def refresh_paid():
         new = {uid for uid, u in users.items() if u.get("until", 0) > now}
         for uid in new - PAID_IDS:
             print(f"::add-mask::{uid}")   # прячем ID в логах GitHub Actions
-        if new != PAID_IDS:
+        if first or new != PAID_IDS:
             print(f"Платных подписчиков: {len(new)}")
         PAID_IDS = new
     except Exception as e:
-        print("Не удалось обновить подписчиков:", type(e).__name__)
+        print("Не удалось обновить подписчиков:", type(e).__name__, getattr(getattr(e, "response", None), "status_code", ""))
 
 
 def paid_loop():
@@ -834,7 +842,7 @@ def main():
             if DEADLINE and now > DEADLINE:
                 print("Время смены вышло, завершаюсь.")
                 sys.exit(0)
-            if reader.ever and now - reader.stamp > END_AFTER:
+            if reader.stamp and now - reader.stamp > END_AFTER:   # stamp=0 пока не пришёл ни один кадр
                 print("Стрим закончился, завершаюсь.")
                 sys.exit(0)
             if now < hold_until:
