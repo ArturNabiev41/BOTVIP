@@ -152,12 +152,33 @@ def send_invoice(uid):
        prices=[{"label": f"{DAYS} дней", "amount": PRICE}])
 
 
+USER_COMMANDS = [
+    {"command": "start", "description": "Главное меню и оплата"},
+    {"command": "pay", "description": "Оплатить подписку"},
+    {"command": "status", "description": "Моя подписка"},
+]
+ADMIN_COMMANDS = USER_COMMANDS + [
+    {"command": "list", "description": "Админ: активные подписчики"},
+    {"command": "stats", "description": "Админ: статистика и платежи"},
+    {"command": "grant", "description": "Админ: выдать доступ (ID дни)"},
+    {"command": "revoke", "description": "Админ: отключить доступ (ID)"},
+    {"command": "refund", "description": "Админ: вернуть Stars (ID платёж)"},
+]
+
+
+def setup_menu():
+    """Кнопка «Меню» со списком команд; у админа расширенный список."""
+    tg("setMyCommands", commands=USER_COMMANDS)
+    tg("setMyCommands", commands=ADMIN_COMMANDS, scope={"type": "chat", "chat_id": int(ADMIN_ID)})
+    tg("setChatMenuButton", menu_button={"type": "commands"})
+
+
 def start_text():
     t = ("👋 Привет! Этот бот присылает коды купонов со стримов сразу, как они появляются.\n\n"
          f"Подписка на {DAYS} дней:\n• <b>{PRICE} ⭐</b> звёздами Telegram")
     if CRYPTO_TOKEN:
         t += f"\n• <b>{PRICE_RUB} ₽</b> криптой (USDT, TON и др., по текущему курсу)"
-    return t + "\nКоды приходят во время стримов."
+    return t + "\nКоды приходят во время стримов. Сообщения с кодом удаляются через 3 минуты."
 
 
 # ---------------- обработчики ----------------
@@ -337,6 +358,8 @@ def on_message(m):
     cmd, args = parts[0].split("@")[0].lower(), parts[1:]
     if uid == ADMIN_ID and cmd in ("/grant", "/revoke", "/refund", "/list", "/stats", "/admin"):
         return admin_cmd(cmd, args)
+    if cmd == "/help":
+        cmd = "/start"
     if cmd == "/pay":
         return send(uid, "Выбери способ оплаты:", pay_kb(False))
     if cmd == "/status":
@@ -417,6 +440,7 @@ def main():
         log("CryptoBot подключён:" if me else "CryptoBot: токен не принят, проверь CRYPTO_TOKEN/CRYPTO_HOST", me or "")
         threading.Thread(target=crypto_poller, daemon=True).start()
     tg("deleteWebhook")
+    setup_menu()
     offset, fails = 0, 0
     log("Бот подписок запущен")
     while True:
