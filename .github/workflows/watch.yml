@@ -62,6 +62,7 @@ jobs:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHAT_IDS: ${{ secrets.CHAT_IDS }}
           CPU_CORES: "4"
+          SITE_URL: ${{ vars.SITE_URL }}
           GIST_ID: ${{ secrets.GIST_ID }}
           GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
           DEADLINE: ${{ steps.cfg.outputs.deadline }}
