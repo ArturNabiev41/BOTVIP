@@ -389,8 +389,14 @@ def reminders():
 class Health(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
+        self.send_header("Content-Length", "2")
         self.end_headers()
         self.wfile.write(b"ok")
+
+    def do_HEAD(self):   # UptimeRobot проверяет через HEAD
+        self.send_response(200)
+        self.send_header("Content-Length", "2")
+        self.end_headers()
 
     def log_message(self, *a):
         pass
