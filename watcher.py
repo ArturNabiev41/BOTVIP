@@ -125,16 +125,26 @@ def is_same_coupon(code):
     return any(similar(c, code) >= SAME for c in sent_codes[-6:])
 
 
+# куски названий скинов и сайта, которые не бывают группами настоящего кода
+GAME_WORDS = {"STAT", "TRAK", "AUTO", "CASE", "BATT", "OFFI", "CIAL", "SOUV", "KNIF", "GLOV", "DRAG", "LORE",
+              "FACT", "NEW", "SKIN", "HYPE", "BEAS", "ASII"}
+
+
 def match_code(t, loose=False):
-    m = CODE_RE.search(t)
-    if not m and loose:
-        m = CODE_LOOSE.search(t)
-    if not m:
-        return None
-    code = "-".join(m.groups())
-    if REQUIRE_DIGIT and not mixed(code):
-        return None
-    return code
+    """Строгий формат XXXX-XXXX-XXXX-XXXX. Мягкий режим прощает потерю одного дефиса:
+    в тексте должно быть минимум 2 настоящих дефиса (иначе из слов вроде STATTRAK CZ75-AUTO собираются 'коды')."""
+    cands = [m for m in CODE_RE.finditer(t)]
+    if not cands and loose:
+        cands = [m for m in CODE_LOOSE.finditer(t) if len(re.findall(DASH, m.group(0))) >= 2]
+    for m in cands:
+        groups = m.groups()
+        if any(g in GAME_WORDS for g in groups):
+            continue
+        code = "-".join(groups)
+        if REQUIRE_DIGIT and not mixed(code):
+            continue
+        return code
+    return None
 
 
 PARTIAL_RE = re.compile(B0 + rf"[A-Z0-9]{{3,4}}\s?{DASH}\s?[A-Z0-9]{{4}}\s?{DASH}\s?[A-Z0-9]{{1,4}}" + B1)
@@ -149,7 +159,11 @@ def looks_like_code(t):
     """Строка содержит кусок кода: группы 3-4 / 4 / 1-4 символа через дефисы, не внутри длинного слова.
     Названия скинов (CZ75-AUTO), реквизиты (213965-3301-000) и слова чата сюда не проходят."""
     t = t.upper()
-    return any(mixed(m.group(0)) for m in PARTIAL_RE.finditer(t))
+    for m in PARTIAL_RE.finditer(t):
+        groups = re.findall(r"[A-Z0-9]+", m.group(0))
+        if mixed(m.group(0)) and not any(g in GAME_WORDS for g in groups):
+            return True
+    return False
 
 
 def is_anchor(t):
