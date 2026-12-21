@@ -11,9 +11,10 @@
   CRYPTO_TOKEN токен приложения Crypto Pay из @CryptoBot (необязательно; включает оплату криптой)
   PRICE_RUB    цена в рублях для оплаты криптой (по умолчанию 249)
   KASPI_PHONE, PRICE_KZT, KASPI_NAME   оплата переводом на Kaspi (для Казахстана), ручное подтверждение
+  ADMIN_CONTACT  твой @username (необязательно; без него люди пишут админу через бота)
   CRYPTO_HOST  адрес Crypto Pay API (по умолчанию https://pay.crypt.bot)
 """
-import os, sys, json, time, threading, html, traceback
+import os, re, sys, json, time, threading, html, traceback
 from datetime import datetime, timezone, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import requests
@@ -33,6 +34,7 @@ KASPI_PHONE = os.environ.get("KASPI_PHONE", "")   # номер Kaspi для пе
 KASPI_NAME = os.environ.get("KASPI_NAME", "")     # имя получателя, как оно видно в Kaspi (для сверки)
 PRICE_KZT = os.environ.get("PRICE_KZT", "")       # цена в тенге
 KASPI_ON = bool(KASPI_PHONE and PRICE_KZT)
+ADMIN_CONTACT = os.environ.get("ADMIN_CONTACT", "").lstrip("@")   # необязательно: твой @username; связь через бота работает и без него
 FILE = "subscribers.json"
 API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 GH = {"Authorization": f"Bearer {GIST_TOKEN}", "Accept": "application/vnd.github+json"}
@@ -165,6 +167,7 @@ USER_COMMANDS = [
     {"command": "start", "description": "Главное меню и оплата"},
     {"command": "pay", "description": "Оплатить подписку"},
     {"command": "status", "description": "Моя подписка"},
+    {"command": "support", "description": "Написать админу"},
 ]
 ADMIN_COMMANDS = USER_COMMANDS + [
     {"command": "list", "description": "Админ: активные подписчики"},
@@ -172,6 +175,7 @@ ADMIN_COMMANDS = USER_COMMANDS + [
     {"command": "grant", "description": "Админ: выдать доступ (ID дни)"},
     {"command": "revoke", "description": "Админ: отключить доступ (ID)"},
     {"command": "refund", "description": "Админ: вернуть Stars (ID платёж)"},
+    {"command": "broadcast", "description": "Админ: рассылка всем"},
 ]
 
 
@@ -306,6 +310,89 @@ def crypto_poller():
             log("crypto_poller:", traceback.format_exc())
 
 
+# ---------------- рассылка всем (для аварий и переездов) ----------------
+broadcast_pending = {}   # текст и аудитория, ждущие подтверждения админа
+
+
+def broadcast_targets(only_active):
+    ids = set(store.data["users"].keys())
+    if only_active:
+        ids = {i for i in ids if is_active(i)}
+    else:
+        ids |= set(FREE_IDS)
+    ids.discard(str(ADMIN_ID))
+    return sorted(ids)
+
+
+def broadcast_prepare(raw):
+    """/broadcast [active] текст -> показать админу предпросмотр и спросить подтверждение."""
+    body = raw.split(None, 1)[1] if len(raw.split(None, 1)) > 1 else ""
+    only_active = body.lower().startswith("active ")
+    if only_active:
+        body = body[7:]
+    body = body.strip()
+    if not body:
+        return send(ADMIN_ID, "Формат: <code>/broadcast текст</code> (всем, кто писал боту)\n"
+                              "или <code>/broadcast active текст</code> (только с активной подпиской).")
+    n = len(broadcast_targets(only_active))
+    broadcast_pending["x"] = {"text": body, "active": only_active}
+    send(ADMIN_ID, f"Так увидят получатели ({n} чел.):\n\n{html.escape(body)}",
+         [[{"text": f"📣 Отправить {n}", "callback_data": "bcok"},
+           {"text": "Отмена", "callback_data": "bcno"}]])
+
+
+def broadcast_run(text, only_active):
+    ids = broadcast_targets(only_active)
+    ok = bad = 0
+    for i in ids:
+        j = tg("sendMessage", chat_id=i, text="📣 " + html.escape(text), parse_mode="HTML")
+        if j.get("ok"):
+            ok += 1
+        else:
+            bad += 1
+        time.sleep(0.05)   # лимит Telegram ~30 сообщений в секунду
+    send(ADMIN_ID, f"Рассылка завершена: доставлено {ok}, не доставлено {bad} (заблокировали бота или не писали ему).")
+
+
+# ---------------- связь с админом через бота (тег не нужен) ----------------
+support_wait = {}   # uid -> время, когда человек нажал «Написать админу»
+
+
+def support_kb():
+    kb = [[{"text": "✉️ Написать админу", "callback_data": "support"}]]
+    if ADMIN_CONTACT:
+        kb.append([{"text": f"Или напрямую: @{ADMIN_CONTACT}", "url": f"https://t.me/{ADMIN_CONTACT}"}])
+    return kb
+
+
+def support_start(uid):
+    support_wait[str(uid)] = time.time()
+    send(uid, "Напиши одним сообщением, что случилось (например, когда и сколько перевёл), "
+              "я передам админу. Ответ придёт сюда же.")
+
+
+def support_relay(m):
+    """Сообщение пользователя -> админу. Админ отвечает через «Ответить» на это сообщение."""
+    uid = str(m["from"]["id"])
+    support_wait.pop(uid, None)
+    who = f"@{m['from']['username']}" if m["from"].get("username") else html.escape(m["from"].get("first_name", ""))
+    send(ADMIN_ID, f"✉️ Сообщение от {who}\nID: <code>{uid}</code>\n\n{html.escape(m.get('text', ''))}\n\n"
+                   "<i>Чтобы ответить, нажми «Ответить» на это сообщение.</i>",
+         [[{"text": "👤 Профиль", "url": f"tg://user?id={uid}"}]])
+    send(uid, "Передал админу, ответ придёт сюда.")
+
+
+def support_reply(m):
+    """Ответ админа (reply на пересланное сообщение) -> пользователю."""
+    src = (m.get("reply_to_message") or {}).get("text", "")
+    found = re.search(r"ID: (\d+)", src)
+    if not found:
+        return False
+    send(found.group(1), "💬 Ответ администратора:\n\n" + html.escape(m.get("text", "")))
+    send(ADMIN_ID, "Отправлено.")
+    return True
+
+
 # ---------------- оплата переводом на Kaspi (ручное подтверждение) ----------------
 kaspi_wait = {}   # uid -> время, когда человек запросил реквизиты (ждём скриншот чека)
 
@@ -355,7 +442,7 @@ def kaspi_decide(req, ok):
     if not ok:
         store.touch()
         send(ADMIN_ID, f"Заявка <code>{uid}</code> отклонена.")
-        return send(uid, "Платёж не подтверждён. Если это ошибка, напиши администратору.")
+        return send(uid, "Платёж не подтверждён. Если это ошибка, нажми кнопку ниже и напиши админу.", support_kb())
     until = credit(uid, f"kaspi:{req}", {"kind": "kaspi", "kzt": PRICE_KZT},
                    {"first_name": p.get("name", ""), "username": p.get("username", "")})
     if not until:
@@ -412,7 +499,7 @@ def admin_cmd(cmd, args):
         act = sum(1 for u in store.data["users"].values() if u.get("until", 0) > now)
         send(ADMIN_ID, f"Активных подписчиков: {act}\nПлатежей: {len(store.data['charges'])} (криптой: {crypto_n}, ≈{crypto_n * int(float(PRICE_RUB))} ₽; Kaspi: {kaspi_n})\nВсего звёзд: {total} ⭐")
     else:
-        send(ADMIN_ID, "Команды админа:\n/grant ID [дней]\n/revoke ID\n/refund ID ID_платежа\n/list\n/stats")
+        send(ADMIN_ID, "Команды админа:\n/grant ID [дней]\n/revoke ID\n/refund ID ID_платежа\n/list\n/stats\n/broadcast [active] текст")
 
 
 def on_message(m):
@@ -427,8 +514,21 @@ def on_message(m):
     if not parts:
         return
     cmd, args = parts[0].split("@")[0].lower(), parts[1:]
+    if uid not in store.data["users"]:
+        with store.lock:
+            user(uid)
+        store.touch()
     if uid == ADMIN_ID and cmd in ("/grant", "/revoke", "/refund", "/list", "/stats", "/admin"):
         return admin_cmd(cmd, args)
+    if uid == ADMIN_ID and cmd == "/broadcast":
+        return broadcast_prepare(m["text"])
+    if uid == ADMIN_ID and m.get("reply_to_message") and not cmd.startswith("/"):
+        if support_reply(m):
+            return
+    if cmd == "/support":
+        return support_start(uid)
+    if not cmd.startswith("/") and uid != ADMIN_ID and time.time() - support_wait.get(uid, 0) < 86400:
+        return support_relay(m)
     if cmd == "/help":
         cmd = "/start"
     if cmd == "/pay":
@@ -443,6 +543,15 @@ def on_callback(c):
     tg("answerCallbackQuery", callback_query_id=c["id"])
     if c.get("data") == "pay":
         send_invoice(uid)
+    elif uid == ADMIN_ID and c.get("data") in ("bcok", "bcno"):
+        b = broadcast_pending.pop("x", None)
+        if c["data"] == "bcno" or not b:
+            send(ADMIN_ID, "Отменено." if b else "Рассылка уже отправлена или устарела.")
+        else:
+            send(ADMIN_ID, "Отправляю…")
+            threading.Thread(target=broadcast_run, args=(b["text"], b["active"]), daemon=True).start()
+    elif c.get("data") == "support":
+        support_start(uid)
     elif c.get("data") == "paykaspi" and KASPI_ON:
         kaspi_instructions(uid)
     elif uid == ADMIN_ID and str(c.get("data", "")).startswith(("kok:", "kno:")):
