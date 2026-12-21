@@ -376,10 +376,17 @@ def support_relay(m):
     uid = str(m["from"]["id"])
     support_wait.pop(uid, None)
     who = f"@{m['from']['username']}" if m["from"].get("username") else html.escape(m["from"].get("first_name", ""))
-    send(ADMIN_ID, f"✉️ Сообщение от {who}\nID: <code>{uid}</code>\n\n{html.escape(m.get('text', ''))}\n\n"
-                   "<i>Чтобы ответить, нажми «Ответить» на это сообщение.</i>",
-         [[{"text": "👤 Профиль", "url": f"tg://user?id={uid}"}]])
-    send(uid, "Передал админу, ответ придёт сюда.")
+    kb = [[{"text": "👤 Профиль", "url": f"https://t.me/{m['from']['username']}"}]] if m["from"].get("username") else None
+    text = (f"✉️ Сообщение от {who}\nID: <code>{uid}</code>\n\n{html.escape(m.get('text', ''))}\n\n"
+            "<i>Чтобы ответить, нажми «Ответить» на это сообщение.</i>")
+    r = send(ADMIN_ID, text, kb)
+    if not r.get("ok") and kb:
+        r = send(ADMIN_ID, text)   # на случай, если Telegram не принял кнопку
+    if r.get("ok"):
+        send(uid, "Передал админу, ответ придёт сюда.")
+    else:
+        log("support_relay: не доставлено админу:", r.get("description"))
+        send(uid, "Не получилось передать сообщение, попробуй позже.")
 
 
 def support_reply(m):
