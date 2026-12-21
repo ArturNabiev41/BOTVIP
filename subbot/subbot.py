@@ -399,9 +399,10 @@ kaspi_wait = {}   # uid -> время, когда человек запроси�
 
 def kaspi_instructions(uid):
     kaspi_wait[str(uid)] = time.time()
-    name = f" ({html.escape(KASPI_NAME)})" if KASPI_NAME else ""
+    name = f"\n    Получатель: <b>{html.escape(KASPI_NAME)}</b>" if KASPI_NAME else ""
     send(uid, f"Оплата переводом на Kaspi (работает для плательщиков из Казахстана).\n\n"
               f"1. Переведи <b>{PRICE_KZT} ₸</b> на Kaspi: <code>{html.escape(KASPI_PHONE)}</code>{name}\n"
+              "   (перед переводом сверь имя получателя в приложении)\n"
               f"2. В комментарии к переводу напиши свой ID: <code>{uid}</code>\n"
               "3. Пришли сюда скриншот чека (фото).\n\n"
               f"После проверки доступ включится на {DAYS} дней.")
