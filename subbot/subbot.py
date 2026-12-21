@@ -422,9 +422,6 @@ def support_relay(m):
     if all(r.get("ok") for r in sent):
         if c["n"] == 0:
             send(uid, "Передал админу. Можешь писать дальше, ответ придёт сюда.", end_kb())
-        else:
-            tg("setMessageReaction", chat_id=uid, message_id=m["message_id"],
-               reaction=[{"type": "emoji", "emoji": "👀"}])
         c["n"] += 1
     else:
         log("support_relay: не доставлено админу:", [r.get("description") for r in sent])
@@ -678,6 +675,126 @@ class Health(BaseHTTPRequestHandler):
 
     def log_message(self, *a):
         pass
+
+
+# ---------------- управление чатом: стоп, мут, антиспам ----------------
+SPAM_LIMIT, SPAM_SEC, SPAM_MUTE_MIN = 10, 15, 10   # больше 10 сообщений за 15 сек = мут на 10 мин
+spam_log = {}
+ADMIN_COMMANDS += [
+    {"command": "chat", "description": "Админ: включить/остановить чат"},
+    {"command": "mute", "description": "Админ: мут (ID минуты)"},
+    {"command": "unmute", "description": "Админ: снять мут (ID)"},
+]
+
+
+def chat_off():
+    return store.data.get("chat_off", False)
+
+
+def muted_until(uid):
+    return store.data.get("muted", {}).get(str(uid), 0)
+
+
+def chat_panel():
+    now = time.time()
+    n = sum(1 for t in store.data.get("muted", {}).values() if t > now)
+    text = ("🔴 <b>Чат остановлен</b>" if chat_off() else "🟢 <b>Чат работает</b>") + f"\nВ муте: {n}"
+    button = "▶️ Включить чат" if chat_off() else "⛔ Остановить чат"
+    return text, [[{"text": button, "callback_data": "chat_on" if chat_off() else "chat_off"}]]
+
+
+def mute(uid, minutes):
+    until = time.time() + minutes * 60
+    with store.lock:
+        store.data.setdefault("muted", {})[str(uid)] = until
+    store.touch()
+    send(uid, f"🔇 Ты в муте в чате с админом до {fmt(until)}.")
+    send(ADMIN_ID, f"🔇 <code>{uid}</code> в муте до {fmt(until)}",
+         [[{"text": "🔊 Снять мут", "callback_data": f"unmute:{uid}"}]])
+
+
+def unmute(uid):
+    with store.lock:
+        store.data.get("muted", {}).pop(str(uid), None)
+    store.touch()
+    send(ADMIN_ID, f"🔊 Мут с <code>{html.escape(str(uid))}</code> снят.")
+
+
+def chat_blocked(uid):
+    if str(uid) == ADMIN_ID:
+        return False
+    if chat_off():
+        send(uid, "⛔ Чат с админом временно остановлен. Попробуй позже.")
+        return True
+    if muted_until(uid) > time.time():
+        send(uid, f"🔇 Ты в муте до {fmt(muted_until(uid))}.")
+        return True
+    return False
+
+
+_support_start, _support_relay = support_start, support_relay
+_on_message, _on_callback = on_message, on_callback
+
+
+def support_start(uid):
+    if not chat_blocked(uid):
+        _support_start(uid)
+
+
+def support_relay(m):
+    uid = str(m["from"]["id"])
+    c = support_open(uid)
+    if not c or chat_blocked(uid):
+        return
+    now = time.time()
+    recent = [t for t in spam_log.get(uid, []) if now - t < SPAM_SEC] + [now]
+    spam_log[uid] = recent
+    if len(recent) > SPAM_LIMIT:
+        return mute(uid, SPAM_MUTE_MIN)
+    first = c["n"] == 0
+    _support_relay(m)
+    if first:
+        send(ADMIN_ID, f"Управление <code>{uid}</code>:",
+             [[{"text": "🔇 1 час", "callback_data": f"mute:{uid}:60"},
+               {"text": "🔇 сутки", "callback_data": f"mute:{uid}:1440"}]])
+
+
+def on_message(m):
+    uid = str(m.get("from", {}).get("id", ""))
+    parts = (m.get("text") or "").split()
+    cmd = parts[0].split("@")[0].lower() if parts else ""
+    if m["chat"]["type"] == "private" and uid == ADMIN_ID and cmd in ("/chat", "/mute", "/unmute"):
+        args = parts[1:]
+        if cmd == "/chat":
+            return send(ADMIN_ID, *chat_panel())
+        if cmd == "/mute" and args and args[0].isdigit():
+            minutes = int(args[1]) if len(args) > 1 and args[1].isdigit() else 60
+            return mute(args[0], minutes)
+        if cmd == "/unmute" and args:
+            return unmute(args[0])
+        return send(ADMIN_ID, "Формат: /mute ID минуты или /unmute ID")
+    return _on_message(m)
+
+
+def on_callback(c):
+    uid, data = str(c["from"]["id"]), str(c.get("data", ""))
+    if uid != ADMIN_ID or not data.startswith(("chat_", "mute:", "unmute:")):
+        return _on_callback(c)
+    note = "Готово"
+    if data.startswith("chat_"):
+        with store.lock:
+            store.data["chat_off"] = data == "chat_off"
+        store.touch()
+        note = "Чат остановлен" if chat_off() else "Чат включён"
+        text, kb = chat_panel()
+        tg("editMessageText", chat_id=ADMIN_ID, message_id=c["message"]["message_id"],
+           text=text, parse_mode="HTML", reply_markup={"inline_keyboard": kb})
+    elif data.startswith("mute:"):
+        _, target, minutes = data.split(":")
+        mute(target, int(minutes))
+    else:
+        unmute(data.split(":", 1)[1])
+    tg("answerCallbackQuery", callback_query_id=c["id"], text=note, show_alert="true")
 
 
 def main():
