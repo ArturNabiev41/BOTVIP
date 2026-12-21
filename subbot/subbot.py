@@ -13,6 +13,7 @@
   KASPI_PHONE, PRICE_KZT, KASPI_NAME   оплата переводом на Kaspi (для Казахстана), ручное подтверждение
   ADMIN_CONTACT  твой @username (необязательно; без него люди пишут админу через бота)
   CRYPTO_HOST  адрес Crypto Pay API (по умолчанию https://pay.crypt.bot)
+  DELETE_AFTER_HOURS  через сколько часов удалять сообщения (по умолчанию 24)
 """
 import os, re, sys, json, time, threading, html, traceback
 from datetime import datetime, timezone, timedelta
@@ -26,6 +27,8 @@ GIST_ID = os.environ.get("GIST_ID", "")
 GIST_TOKEN = os.environ.get("GIST_TOKEN", "")
 PRICE = int(os.environ.get("PRICE_STARS", "150"))
 DAYS = int(os.environ.get("DAYS", "30"))
+DELETE_AFTER_HOURS = max(1, min(47, int(os.environ.get("DELETE_AFTER_HOURS", "24"))))
+DELETE_AFTER_SECONDS = DELETE_AFTER_HOURS * 3600
 PORT = int(os.environ.get("PORT", "7860"))
 CRYPTO_TOKEN = os.environ.get("CRYPTO_TOKEN", "")
 PRICE_RUB = os.environ.get("PRICE_RUB", "249")
@@ -54,7 +57,7 @@ def fmt(ts):
 class Store:
     def __init__(self):
         self.lock = threading.RLock()
-        self.data = {"users": {}, "charges": {}, "crypto_pending": {}, "kaspi_pending": {}, "kaspi_seq": 0}
+        self.data = {"users": {}, "charges": {}, "crypto_pending": {}, "kaspi_pending": {}, "kaspi_seq": 0, "delete_queue": []}
         self.dirty = False
 
     def load(self):
@@ -70,6 +73,7 @@ class Store:
         d.setdefault("crypto_pending", {})
         d.setdefault("kaspi_pending", {})
         d.setdefault("kaspi_seq", 0)
+        d.setdefault("delete_queue", [])
         self.data = d
 
     def _push(self):
@@ -111,6 +115,23 @@ def is_active(uid):
 
 
 # ---------------- Telegram ----------------
+def queue_message_deletion(chat_id, message_id):
+    """Поставить сообщение в очередь удаления; очередь хранится в Gist."""
+    if chat_id is None or message_id is None:
+        return
+    try:
+        item = {"chat_id": int(chat_id), "message_id": int(message_id),
+                "delete_at": int(time.time()) + DELETE_AFTER_SECONDS}
+        with store.lock:
+            queue = store.data.setdefault("delete_queue", [])
+            # Не добавляем один и тот же message_id повторно.
+            if not any(x.get("chat_id") == item["chat_id"] and x.get("message_id") == item["message_id"] for x in queue):
+                queue.append(item)
+            store.dirty = True
+    except Exception as e:
+        log("delete queue:", type(e).__name__)
+
+
 def tg(method, **p):
     for k, v in list(p.items()):
         if isinstance(v, (dict, list)):
@@ -123,7 +144,42 @@ def tg(method, **p):
         return {"ok": False}
     if not j.get("ok"):
         log(f"tg {method}: {j.get('description')}")
+    elif method in {"sendMessage", "sendInvoice", "copyMessage", "forwardMessage"}:
+        result = j.get("result") or {}
+        message_id = result.get("message_id")
+        if message_id is not None:
+            queue_message_deletion(p.get("chat_id"), message_id)
     return j
+
+
+def cleanup_messages():
+    """Удаляет все поставленные в очередь сообщения после заданного срока."""
+    while True:
+        time.sleep(60)
+        now = int(time.time())
+        with store.lock:
+            queue = list(store.data.get("delete_queue", []))
+        if not queue:
+            continue
+        due = [item for item in queue if item.get("delete_at", now + 1) <= now]
+        if not due:
+            continue
+        processed = set()
+        for item in due:
+            result = tg("deleteMessage", chat_id=item.get("chat_id"), message_id=item.get("message_id"))
+            processed.add((item.get("chat_id"), item.get("message_id")))
+            # Не оставляем без конца в очереди уже удалённые/недоступные сообщения.
+            if not result.get("ok"):
+                log("cleanup: сообщение не удалено:", item.get("chat_id"), item.get("message_id"),
+                    result.get("description", "unknown error"))
+        with store.lock:
+            # Удаляем только обработанные элементы, не затрагивая новые сообщения,
+            # которые могли попасть в очередь во время работы цикла.
+            store.data["delete_queue"] = [
+                item for item in store.data.get("delete_queue", [])
+                if (item.get("chat_id"), item.get("message_id")) not in processed
+            ]
+            store.dirty = True
 
 
 def send(chat, text, kb=None):
@@ -822,6 +878,9 @@ _handle_message = on_message
 
 
 def on_message(m):
+    # Удаляем не только команды, а вообще все входящие сообщения в личке.
+    if (m.get("chat") or {}).get("type") == "private":
+        queue_message_deletion(m["chat"].get("id"), m.get("message_id"))
     _handle_message(m)
     parts = (m.get("text") or "").split()
     if m["chat"]["type"] == "private" and parts and parts[0].split("@")[0].lower() in CLEAN_COMMANDS:
@@ -837,6 +896,7 @@ def main():
     log(f"Подписчиков в базе: {len(store.data['users'])}")
     threading.Thread(target=lambda: HTTPServer(("0.0.0.0", PORT), Health).serve_forever(), daemon=True).start()
     threading.Thread(target=store.flusher, daemon=True).start()
+    threading.Thread(target=cleanup_messages, daemon=True).start()
     threading.Thread(target=reminders, daemon=True).start()
     if CRYPTO_TOKEN:
         me = crypto_call("getMe")
@@ -845,7 +905,7 @@ def main():
     tg("deleteWebhook")
     setup_menu()
     offset, fails = 0, 0
-    log("Бот подписок запущен")
+    log(f"Бот подписок запущен; очистка сообщений через {DELETE_AFTER_HOURS} ч.")
     while True:
         j = tg("getUpdates", offset=offset, timeout=50,
                allowed_updates=["message", "callback_query", "pre_checkout_query"])
