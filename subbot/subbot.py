@@ -168,6 +168,7 @@ USER_COMMANDS = [
     {"command": "pay", "description": "Оплатить подписку"},
     {"command": "status", "description": "Моя подписка"},
     {"command": "support", "description": "Написать админу"},
+    {"command": "stop", "description": "Завершить чат с админом"},
 ]
 ADMIN_COMMANDS = USER_COMMANDS + [
     {"command": "list", "description": "Админ: активные подписчики"},
@@ -354,8 +355,14 @@ def broadcast_run(text, only_active):
     send(ADMIN_ID, f"Рассылка завершена: доставлено {ok}, не доставлено {bad} (заблокировали бота или не писали ему).")
 
 
-# ---------------- связь с админом через бота (тег не нужен) ----------------
-support_wait = {}   # uid -> время, когда человек нажал «Написать админу»
+# ---------------- чат с админом через бота (тег не нужен) ----------------
+CHAT_TTL = 6 * 3600     # чат сам закрывается после 6 часов тишины
+chat_open = {}          # uid -> {"ts": последняя активность, "n": сколько сообщений отправлено админу}
+support_map = {}        # id сообщения у админа -> uid человека (чтобы «Ответить» работало и на фото)
+
+
+def end_kb():
+    return [[{"text": "❌ Завершить чат", "callback_data": "support_end"}]]
 
 
 def support_kb():
@@ -365,38 +372,84 @@ def support_kb():
     return kb
 
 
+def support_open(uid):
+    c = chat_open.get(str(uid))
+    if c and time.time() - c["ts"] < CHAT_TTL:
+        return c
+    chat_open.pop(str(uid), None)
+    return None
+
+
 def support_start(uid):
-    support_wait[str(uid)] = time.time()
-    send(uid, "Напиши одним сообщением, что случилось (например, когда и сколько перевёл), "
-              "я передам админу. Ответ придёт сюда же.")
+    chat_open[str(uid)] = {"ts": time.time(), "n": 0}
+    send(uid, "💬 Ты в чате с админом. Пиши сколько нужно: текст, фото, скриншоты. "
+              "Ответы придут сюда.\n\nЧтобы выйти, нажми кнопку или отправь /stop.", end_kb())
+
+
+def support_end(uid, by_admin=False):
+    if chat_open.pop(str(uid), None) is None and not by_admin:
+        return send(uid, "Чат с админом и так закрыт.")
+    send(uid, "Админ завершил чат. Если понадобится, нажми /support." if by_admin
+         else "Чат с админом закрыт. Если понадобится, нажми /support.")
 
 
 def support_relay(m):
-    """Сообщение пользователя -> админу. Админ отвечает через «Ответить» на это сообщение."""
+    """Любое сообщение человека (текст, фото, файл, голос) -> админу."""
     uid = str(m["from"]["id"])
-    support_wait.pop(uid, None)
+    c = support_open(uid)
+    if not c:
+        return
+    c["ts"] = time.time()
     who = f"@{m['from']['username']}" if m["from"].get("username") else html.escape(m["from"].get("first_name", ""))
     kb = [[{"text": "👤 Профиль", "url": f"https://t.me/{m['from']['username']}"}]] if m["from"].get("username") else None
-    text = (f"✉️ Сообщение от {who}\nID: <code>{uid}</code>\n\n{html.escape(m.get('text', ''))}\n\n"
-            "<i>Чтобы ответить, нажми «Ответить» на это сообщение.</i>")
-    r = send(ADMIN_ID, text, kb)
-    if not r.get("ok") and kb:
-        r = send(ADMIN_ID, text)   # на случай, если Telegram не принял кнопку
-    if r.get("ok"):
-        send(uid, "Передал админу, ответ придёт сюда.")
+    head = f"✉️ Сообщение от {who}\nID: <code>{uid}</code>"
+    tail = "\n\n<i>Чтобы ответить, нажми «Ответить» на это сообщение.</i>"
+    if m.get("text"):
+        text = head + "\n\n" + html.escape(m["text"]) + tail
+        r = send(ADMIN_ID, text, kb)
+        if not r.get("ok") and kb:
+            r = send(ADMIN_ID, text)
+        sent = [r]
+    else:   # фото, файл, голос и т.п.: шапка, затем копия сообщения
+        r1 = send(ADMIN_ID, head + tail, kb)
+        if not r1.get("ok") and kb:
+            r1 = send(ADMIN_ID, head + tail)
+        r2 = tg("copyMessage", chat_id=ADMIN_ID, from_chat_id=m["chat"]["id"], message_id=m["message_id"])
+        sent = [r1, r2]
+    for r in sent:
+        if r.get("ok"):
+            support_map[r["result"]["message_id"]] = uid
+    if all(r.get("ok") for r in sent):
+        if c["n"] == 0:
+            send(uid, "Передал админу. Можешь писать дальше, ответ придёт сюда.", end_kb())
+        else:
+            tg("setMessageReaction", chat_id=uid, message_id=m["message_id"],
+               reaction=[{"type": "emoji", "emoji": "👀"}])
+        c["n"] += 1
     else:
-        log("support_relay: не доставлено админу:", r.get("description"))
+        log("support_relay: не доставлено админу:", [r.get("description") for r in sent])
         send(uid, "Не получилось передать сообщение, попробуй позже.")
 
 
 def support_reply(m):
-    """Ответ админа (reply на пересланное сообщение) -> пользователю."""
-    src = (m.get("reply_to_message") or {}).get("text", "")
-    found = re.search(r"ID: (\d+)", src)
-    if not found:
+    """Ответ админа («Ответить» на сообщение от человека) -> человеку. Работает с текстом и медиа."""
+    rep = m.get("reply_to_message") or {}
+    target = support_map.get(rep.get("message_id"))
+    if not target:
+        found = re.search(r"ID: (\d+)", rep.get("text", ""))
+        target = found.group(1) if found else None
+    if not target:
         return False
-    send(found.group(1), "💬 Ответ администратора:\n\n" + html.escape(m.get("text", "")))
-    send(ADMIN_ID, "Отправлено.")
+    if m.get("text"):
+        r = send(target, "💬 Ответ администратора:\n\n" + html.escape(m["text"]), end_kb())
+    else:
+        r = tg("copyMessage", chat_id=target, from_chat_id=m["chat"]["id"], message_id=m["message_id"],
+               reply_markup={"inline_keyboard": end_kb()})
+    if r.get("ok"):
+        chat_open[str(target)] = {"ts": time.time(), "n": 1}   # человек может сразу отвечать
+        send(ADMIN_ID, "Отправлено.")
+    else:
+        send(ADMIN_ID, "Не доставлено: " + html.escape(str(r.get("description"))))
     return True
 
 
@@ -507,7 +560,7 @@ def admin_cmd(cmd, args):
         act = sum(1 for u in store.data["users"].values() if u.get("until", 0) > now)
         send(ADMIN_ID, f"Активных подписчиков: {act}\nПлатежей: {len(store.data['charges'])} (криптой: {crypto_n}, ≈{crypto_n * int(float(PRICE_RUB))} ₽; Kaspi: {kaspi_n})\nВсего звёзд: {total} ⭐")
     else:
-        send(ADMIN_ID, "Команды админа:\n/grant ID [дней]\n/revoke ID\n/refund ID ID_платежа\n/list\n/stats\n/broadcast [active] текст")
+        send(ADMIN_ID, "Команды админа:\n/grant ID [дней]\n/revoke ID\n/refund ID ID_платежа\n/list\n/stats\n/broadcast [active] текст\n/close ID (закрыть чат с человеком)\n\nЧтобы ответить человеку, нажми «Ответить» на его сообщение.")
 
 
 def on_message(m):
@@ -516,26 +569,34 @@ def on_message(m):
     if "successful_payment" in m:
         return on_paid(m)
     uid = str(m["from"]["id"])
-    if m.get("photo") or (m.get("document") and str(m["document"].get("mime_type", "")).startswith("image/")):
-        return on_kaspi_photo(m)
-    parts = (m.get("text") or "").split()
-    if not parts:
-        return
-    cmd, args = parts[0].split("@")[0].lower(), parts[1:]
     if uid not in store.data["users"]:
         with store.lock:
             user(uid)
         store.touch()
+    if uid == ADMIN_ID and m.get("reply_to_message") and support_reply(m):
+        return
+    is_photo = m.get("photo") or (m.get("document") and str(m["document"].get("mime_type", "")).startswith("image/"))
+    chat = support_open(uid) if uid != ADMIN_ID else None
+    if is_photo:
+        # чек Kaspi или картинка в чат с админом: что было включено позже
+        if chat and chat["ts"] >= kaspi_wait.get(uid, 0) and not (m.get("caption") or "").startswith("/"):
+            return support_relay(m)
+        return on_kaspi_photo(m)
+    parts = (m.get("text") or "").split()
+    if not parts:
+        return support_relay(m) if chat else None
+    cmd, args = parts[0].split("@")[0].lower(), parts[1:]
     if uid == ADMIN_ID and cmd in ("/grant", "/revoke", "/refund", "/list", "/stats", "/admin"):
         return admin_cmd(cmd, args)
     if uid == ADMIN_ID and cmd == "/broadcast":
         return broadcast_prepare(m["text"])
-    if uid == ADMIN_ID and m.get("reply_to_message") and not cmd.startswith("/"):
-        if support_reply(m):
-            return
+    if uid == ADMIN_ID and cmd == "/close" and args:
+        return support_end(args[0], by_admin=True)
     if cmd == "/support":
         return support_start(uid)
-    if not cmd.startswith("/") and uid != ADMIN_ID and time.time() - support_wait.get(uid, 0) < 86400:
+    if cmd == "/stop":
+        return support_end(uid)
+    if not cmd.startswith("/") and chat:
         return support_relay(m)
     if cmd == "/help":
         cmd = "/start"
@@ -560,6 +621,8 @@ def on_callback(c):
             threading.Thread(target=broadcast_run, args=(b["text"], b["active"]), daemon=True).start()
     elif c.get("data") == "support":
         support_start(uid)
+    elif c.get("data") == "support_end":
+        support_end(uid)
     elif c.get("data") == "paykaspi" and KASPI_ON:
         kaspi_instructions(uid)
     elif uid == ADMIN_ID and str(c.get("data", "")).startswith(("kok:", "kno:")):
