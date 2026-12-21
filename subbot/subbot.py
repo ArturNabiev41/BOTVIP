@@ -598,10 +598,10 @@ def on_message(m):
     if cmd == "/help":
         cmd = "/start"
     if cmd == "/pay":
-        return send(uid, "Выбери способ оплаты:", pay_kb(False))
+        return send_menu(uid, "Выбери способ оплаты:", pay_kb(False))
     if cmd == "/status":
-        return send(uid, status_text(uid), None if str(uid) in FREE_IDS else pay_kb(False))
-    send(uid, start_text() + "\n\n" + status_text(uid), None if uid in FREE_IDS else pay_kb())
+        return send_menu(uid, status_text(uid), None if str(uid) in FREE_IDS else pay_kb(False))
+    send_menu(uid, start_text() + "\n\n" + status_text(uid), None if uid in FREE_IDS else pay_kb())
 
 
 def on_callback(c):
@@ -627,7 +627,7 @@ def on_callback(c):
     elif c.get("data") == "paycrypto" and CRYPTO_TOKEN:
         send_crypto_invoice(uid, c["from"])
     elif c.get("data") == "status":
-        send(uid, status_text(uid), pay_kb(False))
+        send_menu(uid, status_text(uid), pay_kb(False))
 
 
 def on_precheckout(q):
@@ -795,6 +795,37 @@ def on_callback(c):
     else:
         unmute(data.split(":", 1)[1])
     tg("answerCallbackQuery", callback_query_id=c["id"], text=note, show_alert="true")
+
+
+# ---------------- чистка переписки ----------------
+menu_ids = {}   # uid -> id последнего меню бота
+CLEAN_COMMANDS = {"/start", "/help", "/pay", "/status", "/support", "/stop", "/chat", "/mute", "/unmute",
+                  "/list", "/stats", "/admin", "/grant", "/revoke", "/refund", "/broadcast", "/close"}
+
+
+def delete_msg(chat, message_id):
+    tg("deleteMessage", chat_id=chat, message_id=message_id)
+
+
+def send_menu(uid, text, kb=None):
+    """Новое меню заменяет предыдущее."""
+    r = send(uid, text, kb)
+    if r.get("ok"):
+        old = menu_ids.get(str(uid))
+        menu_ids[str(uid)] = r["result"]["message_id"]
+        if old:
+            delete_msg(uid, old)
+    return r
+
+
+_handle_message = on_message
+
+
+def on_message(m):
+    _handle_message(m)
+    parts = (m.get("text") or "").split()
+    if m["chat"]["type"] == "private" and parts and parts[0].split("@")[0].lower() in CLEAN_COMMANDS:
+        delete_msg(m["chat"]["id"], m["message_id"])
 
 
 def main():
