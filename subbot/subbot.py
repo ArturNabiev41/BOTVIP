@@ -233,6 +233,7 @@ ADMIN_COMMANDS = USER_COMMANDS + [
     {"command": "revoke", "description": "Админ: отключить доступ (ID)"},
     {"command": "refund", "description": "Админ: вернуть Stars (ID платёж)"},
     {"command": "broadcast", "description": "Админ: рассылка всем"},
+    {"command": "bot", "description": "Админ: работает ли слежка"},
 ]
 
 
