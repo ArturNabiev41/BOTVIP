@@ -613,7 +613,26 @@ def admin_cmd(cmd, args):
         act = sum(1 for u in store.data["users"].values() if u.get("until", 0) > now)
         send(ADMIN_ID, f"Активных подписчиков: {act}\nПлатежей: {len(store.data['charges'])} (криптой: {crypto_n}, ≈{crypto_n * int(float(PRICE_RUB))} ₽; Kaspi: {kaspi_n})\nВсего звёзд: {total} ⭐")
     else:
-        send(ADMIN_ID, "Команды админа:\n/grant ID [дней]\n/revoke ID\n/refund ID ID_платежа\n/list\n/stats\n/broadcast [active] текст\n/close ID (закрыть чат с человеком)\n\nЧтобы ответить человеку, нажми «Ответить» на его сообщение.")
+        send(ADMIN_ID, "Команды админа:\n/grant ID [дней]\n/revoke ID\n/refund ID ID_платежа\n/list\n/stats\n/bot (работает ли слежка)\n/broadcast [active] текст\n/close ID (закрыть чат с человеком)\n\nЧтобы ответить человеку, нажми «Ответить» на его сообщение.")
+
+
+def watcher_status():
+    try:
+        r = requests.get(f"https://api.github.com/gists/{GIST_ID}", headers=GH, timeout=20)
+        r.raise_for_status()
+        f = r.json()["files"].get("status.json")
+        if not f:
+            return "Статуса ещё нет: watcher ни разу не запускался."
+        d = json.loads(f["content"])
+    except Exception as e:
+        return f"Не удалось прочитать статус: {type(e).__name__}"
+    now = time.time()
+    if not d["running"]:
+        return f"🔴 Слежка выключена с {fmt(d['updated'])}"
+    if now - d["updated"] > 180:
+        return f"⚠️ Watcher не отвечает с {fmt(d['updated'])}"
+    frame = f"{int(d['updated'] - d['last_frame'])} с назад" if d["last_frame"] else "ещё не было"
+    return f"🟢 Слежка идёт\nПоследний кадр: {frame}\nКупонов найдено: {d['found']}"
 
 
 def on_message(m):
@@ -641,6 +660,8 @@ def on_message(m):
     cmd, args = parts[0].split("@")[0].lower(), parts[1:]
     if uid == ADMIN_ID and cmd in ("/grant", "/revoke", "/refund", "/list", "/stats", "/admin"):
         return admin_cmd(cmd, args)
+    if uid == ADMIN_ID and cmd == "/bot":
+        return send(ADMIN_ID, watcher_status())
     if uid == ADMIN_ID and cmd == "/broadcast":
         return broadcast_prepare(m["text"])
     if uid == ADMIN_ID and cmd == "/close" and args:
@@ -856,7 +877,7 @@ def on_callback(c):
 # ---------------- чистка переписки ----------------
 menu_ids = {}   # uid -> id последнего меню бота
 CLEAN_COMMANDS = {"/start", "/help", "/pay", "/status", "/support", "/stop", "/chat", "/mute", "/unmute",
-                  "/list", "/stats", "/admin", "/grant", "/revoke", "/refund", "/broadcast", "/close"}
+                  "/list", "/stats", "/admin", "/grant", "/revoke", "/refund", "/broadcast", "/close", "/bot"}
 
 
 def delete_msg(chat, message_id):
