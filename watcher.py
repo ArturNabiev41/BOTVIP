@@ -257,6 +257,7 @@ def recipients():
 
 
 def report_error(chat_id, label, reason):
+    last_error[chat_id] = reason
     print(f"Telegram ОШИБКА [ID {chat_id}] {label}: {reason}")
     if not ERRORS_TO_ADMIN or chat_id == ADMIN_ID or chat_id not in CHAT_IDS:
         return   # платные подписчики: только в лог (замаскирован), админа не дёргаем
@@ -334,8 +335,6 @@ def send_one(chat_id, method, data, files, label):
             print(f"Telegram [ID {chat_id}]: {label}: {reason}, повторяю")
     if r.ok:
         schedule_delete(chat_id, r)
-        if label.startswith(("фото с кодом", "код текстом")):
-            got_ids.add(chat_id)
         if TG_LOG:
             print(f"Telegram [ID {chat_id}]: {label} ушло за {time.time() - t0:.2f} с")
         return True, False
@@ -349,8 +348,10 @@ def broadcast(method, data, files=None, label="", fallback=None):
     def work(cid):
         ok, fatal = send_one(cid, method, with_site(data), files, label)
         if not ok and not fatal and fallback:
-            send_one(cid, "sendMessage", with_site({"text": fallback, "parse_mode": "Markdown"}),
-                     None, label + " (текстом)")
+            ok, _ = send_one(cid, "sendMessage", with_site({"text": fallback, "parse_mode": "Markdown"}),
+                             None, label + " (текстом)")
+        if not ok and label.startswith(("фото с кодом", "код текстом")):
+            missed.setdefault(cid, Counter())[last_error.get(cid, "неизвестная ошибка")] += 1
 
     for cid in recipients():
         threading.Thread(target=work, args=(cid,), daemon=True).start()
@@ -835,7 +836,8 @@ def read_smart(ocr, frame, trig):
 NO_START = 45 * 60    # столько ждём первый кадр (бот стартует за 30 минут до стрима)
 NO_FRAMES = 5 * 60    # столько без новых кадров считаем обрывом
 found_count = 0
-got_ids = set()
+missed = {}        # ID -> Counter(причина: сколько раз код не дошёл)
+last_error = {}    # ID -> последняя причина ошибки
 watch_started = 0.0
 
 
@@ -886,7 +888,9 @@ def finish():
     if not watch_started:
         return
     write_status(False, last_stamp)
-    tell_admin(f"📊 Слежка завершена\nКупонов найдено: {found_count}\nЧеловек получили коды: {len(got_ids)}")
+    lines = [f"ID {cid}: {reason} (раз: {n})" for cid, c in list(missed.items()) for reason, n in c.items()]
+    report = "\n".join(lines) if lines else "ошибок отправки кодов не было"
+    tell_admin(f"📊 Слежка завершена\nКупонов найдено: {found_count}\nНе дошло:\n{report}"[:4000])
 
 
 # ---------- главный цикл ----------
