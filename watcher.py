@@ -334,6 +334,8 @@ def send_one(chat_id, method, data, files, label):
             print(f"Telegram [ID {chat_id}]: {label}: {reason}, повторяю")
     if r.ok:
         schedule_delete(chat_id, r)
+        if label.startswith(("фото с кодом", "код текстом")):
+            got_ids.add(chat_id)
         if TG_LOG:
             print(f"Telegram [ID {chat_id}]: {label} ушло за {time.time() - t0:.2f} с")
         return True, False
@@ -382,6 +384,9 @@ def send_photo(code, img, correction=False):
 
 
 def deliver(code, photo=None, correction=False, info=""):
+    global found_count
+    if not correction:
+        found_count += 1
     # 1) буфер обмена и звук сразу
     try:
         if pyperclip:
@@ -826,8 +831,67 @@ def read_smart(ocr, frame, trig):
     return read_frame(ocr, frame)
 
 
+# ---------- тревоги, статус и итог ----------
+NO_START = 45 * 60    # столько ждём первый кадр (бот стартует за 30 минут до стрима)
+NO_FRAMES = 5 * 60    # столько без новых кадров считаем обрывом
+found_count = 0
+got_ids = set()
+watch_started = 0.0
+
+
+def tell_admin(text):
+    try:
+        session.post(f"{API}/sendMessage", data={"chat_id": ADMIN_ID, "text": text}, timeout=10)
+    except Exception as e:
+        print("Не удалось написать админу:", type(e).__name__)
+
+
+def write_status(running, stamp):
+    """Кладёт status.json в тот же Gist, чтобы subbot мог ответить на /bot."""
+    if not (GIST_ID and GIST_TOKEN):
+        return
+    data = {"running": running, "updated": time.time(), "last_frame": stamp, "found": found_count}
+    try:
+        requests.patch(f"https://api.github.com/gists/{GIST_ID}",
+                       headers={"Authorization": f"Bearer {GIST_TOKEN}", "Accept": "application/vnd.github+json"},
+                       json={"files": {"status.json": {"content": json.dumps(data)}}}, timeout=20).raise_for_status()
+    except Exception as e:
+        print("Статус не записан:", type(e).__name__)
+
+
+last_stamp = 0.0
+
+
+def monitor(reader):
+    global last_stamp
+    alerted = False
+    written = 0.0
+    while True:
+        now = time.time()
+        last_stamp = reader.stamp
+        bad = now - reader.stamp > NO_FRAMES if reader.stamp else now - watch_started > NO_START
+        if bad and not alerted:
+            tell_admin("⚠️ Нет картинки: " + ("стрим оборвался или уже закончился" if reader.stamp
+                                               else "стрим так и не открылся"))
+        elif alerted and not bad:
+            tell_admin("✅ Картинка снова есть")
+        alerted = bad
+        if now - written >= 60:
+            written = now
+            write_status(True, reader.stamp)
+        time.sleep(10)
+
+
+def finish():
+    if not watch_started:
+        return
+    write_status(False, last_stamp)
+    tell_admin(f"📊 Слежка завершена\nКупонов найдено: {found_count}\nЧеловек получили коды: {len(got_ids)}")
+
+
 # ---------- главный цикл ----------
 def main():
+    global watch_started
     if not BOT_TOKEN or not CHAT_IDS:
         sys.exit("Не заданы BOT_TOKEN / CHAT_IDS (переменные окружения)")
     page = (sys.argv[1] if len(sys.argv) > 1 else STREAM_URL) or input("Вставь ссылку на стрим: ")
@@ -851,6 +915,8 @@ def main():
     print("Готово. Слежу... (Ctrl+C для выхода)")
 
     reader = StreamReader(page)
+    watch_started = time.time()
+    threading.Thread(target=monitor, args=(reader,), daemon=True).start()
     saved = False
     seen_stamp = 0.0
     last_scan = 0.0
@@ -972,3 +1038,5 @@ if __name__ == "__main__":
         main()
     except KeyboardInterrupt:
         print("Остановлено.")
+    finally:
+        finish()
