@@ -13,6 +13,7 @@
   KASPI_PHONE, PRICE_KZT, KASPI_NAME   оплата переводом на Kaspi (для Казахстана), ручное подтверждение
   ADMIN_CONTACT  твой @username (необязательно; без него люди пишут админу через бота)
   CRYPTO_HOST  адрес Crypto Pay API (по умолчанию https://pay.crypt.bot)
+  CHANNEL_ID   id закрытого канала (-100...): коды идут одним постом всем сразу (необязательно)
   DELETE_AFTER_HOURS  через сколько часов удалять сообщения (по умолчанию 24)
 """
 import os, re, sys, json, time, threading, html, traceback
@@ -38,6 +39,7 @@ KASPI_NAME = os.environ.get("KASPI_NAME", "")     # имя получателя,
 PRICE_KZT = os.environ.get("PRICE_KZT", "")       # цена в тенге
 KASPI_ON = bool(KASPI_PHONE and PRICE_KZT)
 ADMIN_CONTACT = os.environ.get("ADMIN_CONTACT", "").lstrip("@")   # необязательно: твой @username; связь через бота работает и без него
+CHANNEL_ID = os.environ.get("CHANNEL_ID", "").strip()   # закрытый канал для кодов (необязательно)
 FILE = "subscribers.json"
 API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 GH = {"Authorization": f"Bearer {GIST_TOKEN}", "Accept": "application/vnd.github+json"}
@@ -132,7 +134,21 @@ def queue_message_deletion(chat_id, message_id):
         log("delete queue:", type(e).__name__)
 
 
-def tg(method, **p):
+def keep_message(chat_id, message_id):
+    """Убрать сообщение из очереди удаления: это нужная переписка."""
+    try:
+        key = (int(chat_id), int(message_id))
+    except (TypeError, ValueError):
+        return
+    with store.lock:
+        queue = store.data.get("delete_queue", [])
+        rest = [x for x in queue if (x.get("chat_id"), x.get("message_id")) != key]
+        if len(rest) != len(queue):
+            store.data["delete_queue"] = rest
+            store.dirty = True
+
+
+def tg(method, keep=False, **p):
     for k, v in list(p.items()):
         if isinstance(v, (dict, list)):
             p[k] = json.dumps(v, ensure_ascii=False)
@@ -144,7 +160,8 @@ def tg(method, **p):
         return {"ok": False}
     if not j.get("ok"):
         log(f"tg {method}: {j.get('description')}")
-    elif method in {"sendMessage", "sendInvoice", "copyMessage", "forwardMessage"}:
+    elif not keep and method in {"sendMessage", "sendPhoto", "sendDocument", "sendInvoice",
+                                 "copyMessage", "forwardMessage"}:
         result = j.get("result") or {}
         message_id = result.get("message_id")
         if message_id is not None:
@@ -182,11 +199,11 @@ def cleanup_messages():
             store.dirty = True
 
 
-def send(chat, text, kb=None):
+def send(chat, text, kb=None, keep=False):
     p = {"chat_id": chat, "text": text, "parse_mode": "HTML", "disable_web_page_preview": True}
     if kb:
         p["reply_markup"] = {"inline_keyboard": kb}
-    return tg("sendMessage", **p)
+    return tg("sendMessage", keep=keep, **p)
 
 
 def pay_kb(status=True):
@@ -232,6 +249,8 @@ ADMIN_COMMANDS = USER_COMMANDS + [
     {"command": "grant", "description": "Админ: выдать доступ (ID дни)"},
     {"command": "revoke", "description": "Админ: отключить доступ (ID)"},
     {"command": "refund", "description": "Админ: вернуть Stars (ID платёж)"},
+    {"command": "pending", "description": "Админ: заявки Kaspi на проверке"},
+    {"command": "payments", "description": "Админ: платежи человека (ID)"},
     {"command": "broadcast", "description": "Админ: рассылка всем"},
     {"command": "bot", "description": "Админ: работает ли слежка"},
 ]
@@ -276,12 +295,14 @@ def credit(uid, key, info, frm=None):
 
 def notify_paid(uid, until, summary, key):
     send(uid, f"✅ Оплата получена! Подписка активна до <b>{fmt(until)}</b>.\n"
-              "Коды будут приходить сюда во время стримов.")
+              + ("Коды выходят в закрытом канале." if CHANNEL_ID else
+                 "Коды будут приходить сюда во время стримов."), keep=True)
+    send_channel_link(uid)
     if ADMIN_ID:
         u = store.data["users"].get(str(uid), {})
         who = f"@{u['username']}" if u.get("username") else html.escape(u.get("name", ""))
         send(ADMIN_ID, f"💰 Оплата {summary} от {who} (<code>{uid}</code>)\n"
-                       f"До {fmt(until)}\nID платежа: <code>{key}</code>")
+                       f"До {fmt(until)}\nID платежа: <code>{key}</code>", keep=True)
 
 
 def on_paid(m):
@@ -403,12 +424,17 @@ def broadcast_run(text, only_active):
     ids = broadcast_targets(only_active)
     ok = bad = 0
     for i in ids:
-        j = tg("sendMessage", chat_id=i, text="📣 " + html.escape(text), parse_mode="HTML")
+        for _ in range(3):
+            j = tg("sendMessage", chat_id=i, text="📣 " + html.escape(text), parse_mode="HTML")
+            wait = (j.get("parameters") or {}).get("retry_after")
+            if not wait:
+                break
+            time.sleep(wait + 0.5)
         if j.get("ok"):
             ok += 1
         else:
             bad += 1
-        time.sleep(0.05)   # лимит Telegram ~30 сообщений в секунду
+        time.sleep(0.1)    # запас под коды: общий лимит бота ~30 сообщений в секунду
     send(ADMIN_ID, f"Рассылка завершена: доставлено {ok}, не доставлено {bad} (заблокировали бота или не писали ему).")
 
 
@@ -531,21 +557,84 @@ def on_kaspi_photo(m):
         return send(uid, "Твоя заявка уже на проверке, подожди немного.")
     if time.time() - kaspi_wait.get(uid, 0) > 86400:
         return
+    if m.get("photo"):
+        kind, file_id = "photo", m["photo"][-1]["file_id"]
+    else:
+        kind, file_id = "document", m["document"]["file_id"]
+    keep_message(m["chat"]["id"], m["message_id"])   # чек остаётся у человека
     with store.lock:
         store.data["kaspi_seq"] += 1
         req = str(store.data["kaspi_seq"])
-        store.data["kaspi_pending"][req] = {"user": uid, "ts": int(time.time()),
+        store.data["kaspi_pending"][req] = {"user": uid, "ts": int(time.time()), "kind": kind, "file_id": file_id,
                                             "name": m["from"].get("first_name", ""),
                                             "username": m["from"].get("username", "")}
     store.touch()
     kaspi_wait.pop(uid, None)
-    tg("forwardMessage", chat_id=ADMIN_ID, from_chat_id=m["chat"]["id"], message_id=m["message_id"])
-    who = f"@{m['from']['username']}" if m["from"].get("username") else html.escape(m["from"].get("first_name", ""))
-    send(ADMIN_ID, f"🟥 Kaspi: {PRICE_KZT} ₸ от {who} (<code>{uid}</code>)\n"
-                   f"Сверь перевод в приложении Kaspi: сумма и комментарий <code>{uid}</code>.",
-         [[{"text": "✅ Подтвердить", "callback_data": f"kok:{req}"},
-           {"text": "❌ Отклонить", "callback_data": f"kno:{req}"}]])
+    show_kaspi_request(req)
     send(uid, "Чек получен, проверяю. Обычно это занимает недолго.")
+
+
+def show_kaspi_request(req):
+    """Чек и кнопки админу. Не удаляются, пока заявка не решена."""
+    p = store.data["kaspi_pending"].get(req)
+    if not p:
+        return
+    uid = p["user"]
+    shot = None
+    if p.get("file_id"):
+        method = "sendPhoto" if p["kind"] == "photo" else "sendDocument"
+        r = tg(method, keep=True, chat_id=ADMIN_ID, caption=f"Чек к заявке №{req}, ID {uid}",
+               **{p["kind"]: p["file_id"]})
+        if r.get("ok"):
+            shot = r["result"]["message_id"]
+    who = f"@{p['username']}" if p.get("username") else html.escape(p.get("name", ""))
+    note = "" if p.get("file_id") else "\nЧек старой заявки бот не сохранил: поищи в чате или проверь по Kaspi."
+    r = send(ADMIN_ID, f"🟥 Kaspi №{req}: {PRICE_KZT} ₸ от {who} (<code>{uid}</code>), {fmt(p['ts'])}\n"
+                       f"Сверь перевод в приложении Kaspi: сумма и комментарий <code>{uid}</code>.{note}",
+             [[{"text": "✅ Подтвердить", "callback_data": f"kok:{req}"},
+               {"text": "❌ Отклонить", "callback_data": f"kno:{req}"}]], keep=True)
+    with store.lock:
+        if r.get("ok"):
+            p.setdefault("admin_msgs", []).append([shot, r["result"]["message_id"]])
+    store.touch()
+
+
+def show_pending():
+    reqs = sorted(store.data["kaspi_pending"], key=int)
+    if not reqs:
+        return send(ADMIN_ID, "Заявок Kaspi на проверке нет.")
+    send(ADMIN_ID, f"Заявок на проверке: {len(reqs)}" + (" (показываю первые 10)" if len(reqs) > 10 else ""))
+    for req in reqs[:10]:
+        # прежние копии этой заявки убираем, чтобы не было дублей
+        for pair in store.data["kaspi_pending"].get(req, {}).pop("admin_msgs", []):
+            for mid in pair:
+                if mid:
+                    delete_msg(ADMIN_ID, mid)
+        show_kaspi_request(req)
+        time.sleep(0.1)
+
+
+def show_payments(uid):
+    rows = sorted(((c.get("ts", 0), k, c) for k, c in list(store.data["charges"].items()) if c.get("user") == uid),
+                  reverse=True)
+    if not rows:
+        return send(ADMIN_ID, f"Платежей от <code>{html.escape(uid)}</code> нет.")
+    lines = [f"Платежи <code>{html.escape(uid)}</code> (всего {len(rows)}):"]
+    for ts, key, c in rows[:15]:
+        kind = c.get("kind")
+        amount = (f"{c.get('stars')} ⭐" if kind == "stars" else
+                  f"{c.get('rub')} ₽ крипта" if kind == "crypto" else f"{c.get('kzt')} ₸ Kaspi")
+        mark = " (возвращён)" if c.get("refunded") else ""
+        lines.append(f"\n{fmt(ts)}: {amount}{mark}\n<code>{html.escape(key)}</code>")
+    send(ADMIN_ID, "\n".join(lines))
+
+
+def kaspi_cleanup(p, ok):
+    """После решения: кнопки убираем сразу; чек отклонённой заявки удалится позже."""
+    for shot, ask in p.get("admin_msgs", []):
+        delete_msg(ADMIN_ID, ask)
+        if shot and not ok:
+            queue_message_deletion(ADMIN_ID, shot)
 
 
 def kaspi_decide(req, ok):
@@ -554,6 +643,7 @@ def kaspi_decide(req, ok):
     if not p:
         return send(ADMIN_ID, "Эта заявка уже обработана.")
     uid = p["user"]
+    kaspi_cleanup(p, ok)
     if not ok:
         store.touch()
         send(ADMIN_ID, f"Заявка <code>{uid}</code> отклонена.")
@@ -575,7 +665,8 @@ def admin_cmd(cmd, args):
             until = u["until"]
         store.touch()
         send(ADMIN_ID, f"Выдано {days} дн. для <code>{uid}</code>, до {fmt(until)}")
-        send(uid, f"🎁 Тебе открыт доступ до <b>{fmt(until)}</b>.")
+        send(uid, f"🎁 Тебе открыт доступ до <b>{fmt(until)}</b>.", keep=True)
+        send_channel_link(uid)
     elif cmd == "/revoke" and args:
         with store.lock:
             u = store.data["users"].get(args[0])
@@ -591,10 +682,18 @@ def admin_cmd(cmd, args):
                 if u:
                     new_until = u.get("until", 0) - DAYS * 86400
                     u["until"] = new_until if new_until > time.time() else 0
+                c = store.data["charges"].get(args[1])
+                if c:
+                    c["refunded"] = int(time.time())
             store.touch()
+            send(args[0], "↩️ Звёзды за подписку возвращены.", keep=True)
             send(ADMIN_ID, "Звёзды возвращены, срок уменьшен.")
         else:
             send(ADMIN_ID, "Не получилось вернуть: " + html.escape(str(j.get("description"))))
+    elif cmd == "/pending":
+        show_pending()
+    elif cmd == "/payments" and args:
+        show_payments(args[0])
     elif cmd == "/list":
         now = time.time()
         rows = [(u["until"], uid, u) for uid, u in store.data["users"].items() if u.get("until", 0) > now]
@@ -614,7 +713,7 @@ def admin_cmd(cmd, args):
         act = sum(1 for u in store.data["users"].values() if u.get("until", 0) > now)
         send(ADMIN_ID, f"Активных подписчиков: {act}\nПлатежей: {len(store.data['charges'])} (криптой: {crypto_n}, ≈{crypto_n * int(float(PRICE_RUB))} ₽; Kaspi: {kaspi_n})\nВсего звёзд: {total} ⭐")
     else:
-        send(ADMIN_ID, "Команды админа:\n/grant ID [дней]\n/revoke ID\n/refund ID ID_платежа\n/list\n/stats\n/bot (работает ли слежка)\n/broadcast [active] текст\n/close ID (закрыть чат с человеком)\n\nЧтобы ответить человеку, нажми «Ответить» на его сообщение.")
+        send(ADMIN_ID, "Команды админа:\n/grant ID [дней]\n/revoke ID\n/refund ID ID_платежа\n/pending\n/payments ID\n/list\n/stats\n/bot (работает ли слежка)\n/broadcast [active] текст\n/close ID (закрыть чат с человеком)\n\nЧтобы ответить человеку, нажми «Ответить» на его сообщение.")
 
 
 def watcher_status():
@@ -659,7 +758,7 @@ def on_message(m):
     if not parts:
         return support_relay(m) if chat else None
     cmd, args = parts[0].split("@")[0].lower(), parts[1:]
-    if uid == ADMIN_ID and cmd in ("/grant", "/revoke", "/refund", "/list", "/stats", "/admin"):
+    if uid == ADMIN_ID and cmd in ("/grant", "/revoke", "/refund", "/list", "/stats", "/admin", "/pending", "/payments"):
         return admin_cmd(cmd, args)
     if uid == ADMIN_ID and cmd == "/bot":
         return send(ADMIN_ID, watcher_status())
@@ -677,9 +776,10 @@ def on_message(m):
         cmd = "/start"
     if cmd == "/pay":
         return send_menu(uid, "Выбери способ оплаты:", pay_kb(False))
+    kb = channel_kb() if has_access(uid) else []
     if cmd == "/status":
-        return send_menu(uid, status_text(uid), None if str(uid) in FREE_IDS else pay_kb(False))
-    send_menu(uid, start_text() + "\n\n" + status_text(uid), None if uid in FREE_IDS else pay_kb())
+        return send_menu(uid, status_text(uid), kb + ([] if uid in FREE_IDS else pay_kb(False)))
+    send_menu(uid, start_text() + "\n\n" + status_text(uid), kb + ([] if uid in FREE_IDS else pay_kb()))
 
 
 def on_callback(c):
@@ -705,7 +805,71 @@ def on_callback(c):
     elif c.get("data") == "paycrypto" and CRYPTO_TOKEN:
         send_crypto_invoice(uid, c["from"])
     elif c.get("data") == "status":
-        send_menu(uid, status_text(uid), pay_kb(False))
+        send_menu(uid, status_text(uid), (channel_kb() if has_access(uid) else []) + pay_kb(False))
+
+
+# ---------------- закрытый канал ----------------
+def has_access(uid):
+    return str(uid) in FREE_IDS or is_active(uid)
+
+
+def channel_link():
+    """Одна ссылка «по заявке»: бот сам пускает только тех, у кого есть доступ."""
+    link = store.data.get("invite_link")
+    if not link or store.data.get("invite_channel") != CHANNEL_ID:
+        r = tg("createChatInviteLink", chat_id=CHANNEL_ID, creates_join_request="true")
+        if not r.get("ok"):
+            return None
+        link = r["result"]["invite_link"]
+        with store.lock:
+            store.data["invite_link"], store.data["invite_channel"] = link, CHANNEL_ID
+        store.touch()
+    return link
+
+
+def channel_kb():
+    link = channel_link() if CHANNEL_ID else None
+    return [[{"text": "📢 Канал с кодами", "url": link}]] if link else []
+
+
+def send_channel_link(uid):
+    kb = channel_kb()
+    if kb:
+        send(uid, "Вступи в канал с кодами (заявка одобрится сама):", kb, keep=True)
+
+
+def on_join_request(r):
+    if str(r["chat"]["id"]) != CHANNEL_ID:
+        return
+    uid = str(r["from"]["id"])
+    if not has_access(uid):
+        tg("declineChatJoinRequest", chat_id=CHANNEL_ID, user_id=uid)
+        return send(uid, "Для входа в канал нужна подписка.", pay_kb(False))
+    if tg("approveChatJoinRequest", chat_id=CHANNEL_ID, user_id=uid).get("ok"):
+        with store.lock:
+            user(uid)["in_channel"] = True
+        store.touch()
+
+
+def channel_sweep():
+    """Убирает из канала тех, у кого доступ кончился или отключён."""
+    while True:
+        try:
+            changed = False
+            for uid, u in list(store.data["users"].items()):
+                if not u.get("in_channel") or has_access(uid):
+                    continue
+                if tg("banChatMember", chat_id=CHANNEL_ID, user_id=uid).get("ok"):
+                    tg("unbanChatMember", chat_id=CHANNEL_ID, user_id=uid, only_if_banned="true")
+                    with store.lock:
+                        u.pop("in_channel", None)
+                    changed = True
+                time.sleep(0.1)
+            if changed:
+                store.touch()
+        except Exception:
+            log("channel_sweep:", traceback.format_exc())
+        time.sleep(60)
 
 
 def on_precheckout(q):
@@ -878,7 +1042,8 @@ def on_callback(c):
 # ---------------- чистка переписки ----------------
 menu_ids = {}   # uid -> id последнего меню бота
 CLEAN_COMMANDS = {"/start", "/help", "/pay", "/status", "/support", "/stop", "/chat", "/mute", "/unmute",
-                  "/list", "/stats", "/admin", "/grant", "/revoke", "/refund", "/broadcast", "/close", "/bot"}
+                  "/list", "/stats", "/admin", "/grant", "/revoke", "/refund", "/broadcast", "/close", "/bot",
+                  "/pending", "/payments"}
 
 
 def delete_msg(chat, message_id):
@@ -901,7 +1066,7 @@ _handle_message = on_message
 
 def on_message(m):
     # Удаляем не только команды, а вообще все входящие сообщения в личке.
-    if (m.get("chat") or {}).get("type") == "private":
+    if (m.get("chat") or {}).get("type") == "private" and "successful_payment" not in m:
         queue_message_deletion(m["chat"].get("id"), m.get("message_id"))
     _handle_message(m)
     parts = (m.get("text") or "").split()
@@ -926,11 +1091,13 @@ def main():
         threading.Thread(target=crypto_poller, daemon=True).start()
     tg("deleteWebhook")
     setup_menu()
+    if CHANNEL_ID:
+        threading.Thread(target=channel_sweep, daemon=True).start()
     offset, fails = 0, 0
     log(f"Бот подписок запущен; очистка сообщений через {DELETE_AFTER_HOURS} ч.")
     while True:
         j = tg("getUpdates", offset=offset, timeout=50,
-               allowed_updates=["message", "callback_query", "pre_checkout_query"])
+               allowed_updates=["message", "callback_query", "pre_checkout_query", "chat_join_request"])
         if not j.get("ok"):
             fails += 1
             time.sleep(min(30, 2 * fails))
@@ -943,6 +1110,8 @@ def main():
                     on_precheckout(up["pre_checkout_query"])
                 elif "callback_query" in up:
                     on_callback(up["callback_query"])
+                elif "chat_join_request" in up:
+                    on_join_request(up["chat_join_request"])
                 elif "message" in up:
                     on_message(up["message"])
             except Exception:
