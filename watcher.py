@@ -1,5 +1,6 @@
-import os, sys, json, subprocess, re, time, io, wave, math, struct, threading, ctypes
+import os, sys, json, subprocess, re, time, io, wave, math, struct, threading, ctypes, random
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from difflib import SequenceMatcher
 try:
     import winsound
@@ -22,6 +23,8 @@ except Exception:
 # ================== НАСТРОЙКИ ==================
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 CHAT_IDS  = [c.strip() for c in os.environ.get("CHAT_IDS", "").split(",") if c.strip()]
+CHANNEL_ID = os.environ.get("CHANNEL_ID", "").strip()   # если задан, код уходит одним постом в канал
+RATE = 28            # сообщений в секунду без канала (лимит Telegram около 30)
 ERRORS_TO_ADMIN = True
 DEADLINE = float(os.environ.get("DEADLINE", "0") or 0)   # unix-время, когда пора закончить смену (ставит workflow)
 END_AFTER = 1800     # если стрим был и пропал больше чем на 30 мин, считаем, что он закончился, и выходим
@@ -82,6 +85,7 @@ ANCHOR_FULL = re.compile(rf"[A-Z0-9]{{2,5}}\s?{DASH}\s?[A-Z0-9]{{4}}\s?{DASH}\s?
 ANCHOR_PART = re.compile(rf"[A-Z0-9]{{2,4}}\s?{DASH}\s?[A-Z0-9]{{3,4}}\s?{DASH}?")
 
 session = requests.Session()
+session.mount("https://", requests.adapters.HTTPAdapter(pool_maxsize=40))
 API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 sent_codes = []
 
@@ -252,14 +256,18 @@ def paid_loop():
 
 
 def recipients():
-    """Бесплатные (CHAT_IDS) + оплатившие."""
-    return list(CHAT_IDS) + [p for p in PAID_IDS if p not in CHAT_IDS]
+    """Канал, если задан. Иначе бесплатные (CHAT_IDS) первыми, оплатившие в случайном порядке."""
+    if CHANNEL_ID:
+        return [CHANNEL_ID]
+    paid = [p for p in PAID_IDS if p not in CHAT_IDS]
+    random.shuffle(paid)   # в очереди никто не оказывается всегда последним
+    return list(CHAT_IDS) + paid
 
 
 def report_error(chat_id, label, reason):
     last_error[chat_id] = reason
     print(f"Telegram ОШИБКА [ID {chat_id}] {label}: {reason}")
-    if not ERRORS_TO_ADMIN or chat_id == ADMIN_ID or chat_id not in CHAT_IDS:
+    if not ERRORS_TO_ADMIN or chat_id == ADMIN_ID or (chat_id not in CHAT_IDS and chat_id != CHANNEL_ID):
         return   # платные подписчики: только в лог (замаскирован), админа не дёргаем
     key = (chat_id, reason)
     now = time.time()
@@ -318,43 +326,87 @@ def schedule_delete(chat_id, resp):
     t.start()
 
 
+_slot_lock = threading.Lock()
+_next_slot = 0.0
+
+
+def wait_slot():
+    """Выдаёт отправкам очередь: не чаще RATE в секунду на все потоки."""
+    global _next_slot
+    with _slot_lock:
+        now = time.time()
+        at = max(now, _next_slot)
+        _next_slot = at + 1.0 / RATE
+    time.sleep(max(0.0, at - now))
+
+
+def pause_all(seconds):
+    """Telegram ответил 429: придерживаем всю очередь."""
+    global _next_slot
+    with _slot_lock:
+        _next_slot = max(_next_slot, time.time() + seconds)
+
+
 def send_one(chat_id, method, data, files, label):
-    """Отправка одному ID. Возвращает (успех, критичная_ошибка)."""
+    """Отправка одному ID. Возвращает (успех, критичная_ошибка, ответ)."""
     t0 = time.time()
     payload = dict(data)
     payload["chat_id"] = chat_id
-    for attempt in (1, 2):   # при таймауте или обрыве связи пробуем ещё раз
+    errors = 0
+    for _ in range(6):
+        wait_slot()
         try:
             r = session.post(f"{API}/{method}", data=payload, files=files, timeout=(5, 30))
-            break
         except Exception as e:
             reason, fatal = explain(exc=e)
-            if attempt == 2:
-                report_error(chat_id, label, reason)
-                return False, fatal
+            errors += 1
+            if errors == 2:   # при таймауте или обрыве связи пробуем ещё раз
+                break
             print(f"Telegram [ID {chat_id}]: {label}: {reason}, повторяю")
-    if r.ok:
-        schedule_delete(chat_id, r)
-        if TG_LOG:
-            print(f"Telegram [ID {chat_id}]: {label} ушло за {time.time() - t0:.2f} с")
-        return True, False
-    reason, fatal = explain(r)
+            continue
+        if r.ok:
+            schedule_delete(chat_id, r)
+            if TG_LOG:
+                print(f"Telegram [ID {chat_id}]: {label} ушло за {time.time() - t0:.2f} с")
+            return True, False, r
+        reason, fatal = explain(r)
+        if r.status_code != 429:
+            break
+        try:
+            pause_all(r.json()["parameters"]["retry_after"])
+        except Exception:
+            pause_all(1)
     report_error(chat_id, label, reason)
-    return False, fatal
+    return False, fatal, None
+
+
+pool = ThreadPoolExecutor(max_workers=32)
 
 
 def broadcast(method, data, files=None, label="", fallback=None):
-    """Рассылка всем ID параллельно. Если фото не ушло (не из-за ID), шлём текстом."""
-    def work(cid):
-        ok, fatal = send_one(cid, method, with_site(data), files, label)
+    """Рассылка всем. Фото грузим один раз, дальше шлём по file_id: так намного быстрее."""
+    def work(cid, data, files):
+        ok, fatal, r = send_one(cid, method, with_site(data), files, label)
         if not ok and not fatal and fallback:
-            ok, _ = send_one(cid, "sendMessage", with_site({"text": fallback, "parse_mode": "Markdown"}),
-                             None, label + " (текстом)")
+            ok, _, _ = send_one(cid, "sendMessage", with_site({"text": fallback, "parse_mode": "Markdown"}),
+                                None, label + " (текстом)")
         if not ok and label.startswith(("фото с кодом", "код текстом")):
             missed.setdefault(cid, Counter())[last_error.get(cid, "неизвестная ошибка")] += 1
+        return r
 
-    for cid in recipients():
-        threading.Thread(target=work, args=(cid,), daemon=True).start()
+    def run():
+        ids, d, f = recipients(), data, files
+        while ids and f:   # первая удачная загрузка даёт file_id
+            r = work(ids.pop(0), d, f)
+            if r is not None:
+                try:
+                    d, f = {**d, "photo": r.json()["result"]["photo"][-1]["file_id"]}, None
+                except Exception:
+                    pass
+        for cid in ids:
+            pool.submit(work, cid, d, f)
+
+    threading.Thread(target=run, daemon=True).start()
 
 
 def send_text(text):
@@ -432,7 +484,7 @@ def check_telegram():
     results = {}
 
     def one(cid):
-        ok, _ = send_one(cid, "sendMessage", {"text": "✅ Бот запущен"}, None, "проверка при запуске")
+        ok, _, _ = send_one(cid, "sendMessage", {"text": "✅ Бот запущен"}, None, "проверка при запуске")
         results[cid] = ok
 
     ts = [threading.Thread(target=one, args=(c,), daemon=True) for c in CHAT_IDS]
