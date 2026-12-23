@@ -237,23 +237,21 @@ def send_invoice(uid):
 
 
 USER_COMMANDS = [
-    {"command": "start", "description": "Главное меню и оплата"},
-    {"command": "pay", "description": "Оплатить подписку"},
-    {"command": "status", "description": "Моя подписка"},
+    {"command": "start", "description": "Меню и оплата"},
     {"command": "support", "description": "Написать админу"},
-    {"command": "stop", "description": "Завершить чат с админом"},
 ]
 ADMIN_COMMANDS = USER_COMMANDS + [
-    {"command": "list", "description": "Админ: активные подписчики"},
-    {"command": "stats", "description": "Админ: статистика и платежи"},
-    {"command": "grant", "description": "Админ: выдать доступ (ID дни)"},
-    {"command": "revoke", "description": "Админ: отключить доступ (ID)"},
-    {"command": "refund", "description": "Админ: вернуть Stars (ID платёж)"},
-    {"command": "pending", "description": "Админ: заявки Kaspi на проверке"},
-    {"command": "payments", "description": "Админ: платежи человека (ID)"},
-    {"command": "broadcast", "description": "Админ: рассылка всем"},
-    {"command": "bot", "description": "Админ: работает ли слежка"},
+    {"command": "add", "description": "Дать доступ: ID дни"},
+    {"command": "del", "description": "Отключить: ID"},
+    {"command": "check", "description": "Заявки Kaspi"},
+    {"command": "pays", "description": "Платежи: ID"},
+    {"command": "refund", "description": "Вернуть звёзды: ID"},
+    {"command": "list", "description": "Подписчики и статистика"},
+    {"command": "send", "description": "Рассылка: текст"},
+    {"command": "bot", "description": "Работает ли слежка"},
 ]
+# короткие названия; старые команды тоже продолжают работать
+ALIASES = {"/add": "/grant", "/del": "/revoke", "/check": "/pending", "/pays": "/payments", "/send": "/broadcast"}
 
 
 def setup_menu():
@@ -614,6 +612,22 @@ def show_pending():
         time.sleep(0.1)
 
 
+def last_stars_payment(uid):
+    rows = [(c.get("ts", 0), k) for k, c in list(store.data["charges"].items())
+            if c.get("user") == uid and c.get("kind") == "stars" and not c.get("refunded")]
+    return max(rows) if rows else None
+
+
+def ask_refund(uid):
+    p = last_stars_payment(uid)
+    if not p:
+        return send(ADMIN_ID, "Нет платежей звёздами, которые можно вернуть.")
+    ts, key = p
+    stars = store.data["charges"][key].get("stars")
+    send(ADMIN_ID, f"Вернуть {stars} ⭐ за {fmt(ts)} человеку <code>{html.escape(uid)}</code>?",
+         [[{"text": "↩️ Да, вернуть", "callback_data": f"rf:{uid}:{ts}"}]])
+
+
 def show_payments(uid):
     rows = sorted(((c.get("ts", 0), k, c) for k, c in list(store.data["charges"].items()) if c.get("user") == uid),
                   reverse=True)
@@ -690,6 +704,8 @@ def admin_cmd(cmd, args):
             send(ADMIN_ID, "Звёзды возвращены, срок уменьшен.")
         else:
             send(ADMIN_ID, "Не получилось вернуть: " + html.escape(str(j.get("description"))))
+    elif cmd == "/refund" and len(args) == 1:
+        ask_refund(args[0])
     elif cmd == "/pending":
         show_pending()
     elif cmd == "/payments" and args:
@@ -704,6 +720,7 @@ def admin_cmd(cmd, args):
         text = "\n".join(lines)
         for i in range(0, len(text), 3800):
             send(ADMIN_ID, text[i:i + 3800])
+        admin_cmd("/stats", [])
     elif cmd == "/stats":
         now = time.time()
         ch = store.data["charges"].values()
@@ -713,7 +730,10 @@ def admin_cmd(cmd, args):
         act = sum(1 for u in store.data["users"].values() if u.get("until", 0) > now)
         send(ADMIN_ID, f"Активных подписчиков: {act}\nПлатежей: {len(store.data['charges'])} (криптой: {crypto_n}, ≈{crypto_n * int(float(PRICE_RUB))} ₽; Kaspi: {kaspi_n})\nВсего звёзд: {total} ⭐")
     else:
-        send(ADMIN_ID, "Команды админа:\n/grant ID [дней]\n/revoke ID\n/refund ID ID_платежа\n/pending\n/payments ID\n/list\n/stats\n/bot (работает ли слежка)\n/broadcast [active] текст\n/close ID (закрыть чат с человеком)\n\nЧтобы ответить человеку, нажми «Ответить» на его сообщение.")
+        send(ADMIN_ID, "Команды:\n/add ID [дни]: дать доступ\n/del ID: отключить\n/check: заявки Kaspi\n"
+                       "/pays ID: платежи\n/refund ID: вернуть звёзды\n/list: подписчики и статистика\n"
+                       "/send текст: рассылка\n/bot: работает ли слежка\n/chat: остановить чат\n\n"
+                       "Ответить человеку: «Ответить» на его сообщение.")
 
 
 def watcher_status():
@@ -800,6 +820,13 @@ def on_callback(c):
         support_end(uid)
     elif c.get("data") == "paykaspi" and KASPI_ON:
         kaspi_instructions(uid)
+    elif uid == ADMIN_ID and str(c.get("data", "")).startswith("rf:"):
+        _, target, ts = c["data"].split(":")
+        p = last_stars_payment(target)
+        if p and str(p[0]) == ts:   # повторное нажатие не вернёт другой платёж
+            admin_cmd("/refund", [target, p[1]])
+        else:
+            send(ADMIN_ID, "Этот платёж уже возвращён или есть более новый.")
     elif uid == ADMIN_ID and str(c.get("data", "")).startswith(("kok:", "kno:")):
         kaspi_decide(c["data"][4:], c["data"].startswith("kok:"))
     elif c.get("data") == "paycrypto" and CRYPTO_TOKEN:
@@ -881,23 +908,33 @@ def on_precheckout(q):
            error_message="Не удалось создать платёж, нажми «Оплатить» ещё раз")
 
 
+def remind_once():
+    now, changed = time.time(), False
+    for uid, u in list(store.data["users"].items()):
+        until = u.get("until", 0)
+        if not until or uid in FREE_IDS:
+            continue
+        left = until - now
+        if 0 < left <= 3 * 86400:
+            stage = 1 if left <= 86400 else 3
+            mark = f"{int(until)}:{stage}"
+            if u.get("reminded") != mark:
+                when = "меньше суток" if stage == 1 else "меньше 3 дней"
+                send(uid, f"⏰ Подписка скоро закончится: осталось {when} (до {fmt(until)}). "
+                          "Продли сейчас, оставшиеся дни не сгорят.", pay_kb(False))
+                u["reminded"], changed = mark, True
+        elif left <= 0 and u.get("expired_notified") != until:
+            send(uid, "Подписка закончилась. Чтобы снова получать коды, оплати её.", pay_kb(False))
+            u["expired_notified"], changed = until, True
+    if changed:
+        store.touch()
+
+
 def reminders():
     while True:
-        time.sleep(3600)
+        time.sleep(600)
         try:
-            now, changed = time.time(), False
-            for uid, u in list(store.data["users"].items()):
-                until = u.get("until", 0)
-                if not until:
-                    continue
-                if now < until < now + 2 * 86400 and u.get("reminded") != until:
-                    send(uid, f"⏰ Подписка заканчивается {fmt(until)}. Продли, чтобы не пропустить коды.", pay_kb(False))
-                    u["reminded"], changed = until, True
-                elif until <= now and u.get("expired_notified") != until:
-                    send(uid, "Подписка закончилась. Чтобы снова получать коды, оплати её.", pay_kb(False))
-                    u["expired_notified"], changed = until, True
-            if changed:
-                store.touch()
+            remind_once()
         except Exception:
             log("reminders:", traceback.format_exc())
 
@@ -922,11 +959,6 @@ class Health(BaseHTTPRequestHandler):
 # ---------------- управление чатом: стоп, мут, антиспам ----------------
 SPAM_LIMIT, SPAM_SEC, SPAM_MUTE_MIN = 10, 15, 10   # больше 10 сообщений за 15 сек = мут на 10 мин
 spam_log = {}
-ADMIN_COMMANDS += [
-    {"command": "chat", "description": "Админ: включить/остановить чат"},
-    {"command": "mute", "description": "Админ: мут (ID минуты)"},
-    {"command": "unmute", "description": "Админ: снять мут (ID)"},
-]
 
 
 def chat_off():
@@ -1068,6 +1100,11 @@ def on_message(m):
     # Удаляем не только команды, а вообще все входящие сообщения в личке.
     if (m.get("chat") or {}).get("type") == "private" and "successful_payment" not in m:
         queue_message_deletion(m["chat"].get("id"), m.get("message_id"))
+    words = (m.get("text") or "").split(None, 1)
+    if words and str(m.get("from", {}).get("id")) == ADMIN_ID:
+        short = ALIASES.get(words[0].split("@")[0].lower())
+        if short:
+            m = {**m, "text": " ".join([short] + words[1:])}
     _handle_message(m)
     parts = (m.get("text") or "").split()
     if m["chat"]["type"] == "private" and parts and parts[0].split("@")[0].lower() in CLEAN_COMMANDS:
