@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from difflib import SequenceMatcher
 try:
     import winsound
-except ImportError:   # Linux-хостинг: звука нет
+except ImportError:
     winsound = None
 import cv2
 from PIL import Image, ImageDraw, ImageFont
@@ -20,42 +20,39 @@ try:
 except Exception:
     pass
 
-# ================== НАСТРОЙКИ ==================
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 CHAT_IDS  = [c.strip() for c in os.environ.get("CHAT_IDS", "").split(",") if c.strip()]
-CHANNEL_ID = os.environ.get("CHANNEL_ID", "").strip()   # если задан, код уходит одним постом в канал
-RATE = 28            # сообщений в секунду без канала (лимит Telegram около 30)
+CHANNEL_ID = os.environ.get("CHANNEL_ID", "").strip()
+RATE = 28
 ERRORS_TO_ADMIN = True
-DEADLINE = float(os.environ.get("DEADLINE", "0") or 0)   # unix-время, когда пора закончить смену (ставит workflow)
-END_AFTER = 1800     # если стрим был и пропал больше чем на 30 мин, считаем, что он закончился, и выходим
+DEADLINE = float(os.environ.get("DEADLINE", "0") or 0)
+END_AFTER = 1800
 
-STREAM_URL = os.environ.get("STREAM_URL", "")      # ссылка на стрим; если пусто, скрипт спросит при запуске
+STREAM_URL = os.environ.get("STREAM_URL", "")
 QUALITY = "1080p60,1080p,720p60,720p,best"
-FPS = 4              # сколько кадров в секунду брать из стрима
+FPS = 4
 FRAME_W, FRAME_H = 1920, 1080
-CROP = (0.0, 0.0, 1.0, 1.0)   # часть кадра стрима: слева, сверху, справа, снизу (доли)
+CROP = (0.0, 0.0, 1.0, 1.0)
 
-CPU_CORES = int(os.environ.get("CPU_CORES", "2"))  # потоков распознавания (для i5-12500H: 4 быстрых ядра)
+CPU_CORES = int(os.environ.get("CPU_CORES", "2"))
 
 DET_SIDE = 416
-# где стоит код на полноэкранном купоне: слева, сверху, справа, снизу (доли кадра)
 FAST_ZONE = (0.215, 0.45, 0.825, 0.565)
 TRIGGER_FRAC = 0.0004
-PERIODIC = 30.0      # страховочный скан без плашки: пауза после предыдущего, с
-FAST_WINDOW = 12.0   # сколько секунд после появления плашки читать без пауз
-SLOW = 2.0           # дальше, пока плашка висит, читать раз в столько секунд
+PERIODIC = 30.0
+FAST_WINDOW = 12.0
+SLOW = 2.0
 
 VOLUME = 0.12
 SEND_SCREENSHOT = True
-DELETE_AFTER = 180   # сообщения с кодом удаляются через 3 минуты
+DELETE_AFTER = 180
 REFINE = 2.5
 SAME = 0.75
 TG_LOG = True
-SCAN_LOG = True      # печатать каждый скан: почему он был и сколько занял
+SCAN_LOG = True
 DEBUG = False
-USE_COLOR = False    # False: не ждать оранжевую плашку, а искать сам код по формату XXXX-XXXX-XXXX-XXXX
-FULL_SCAN = 1.5      # как часто (с) читать весь кадр, когда USE_COLOR = False
-# ===============================================
+USE_COLOR = False
+FULL_SCAN = 1.5
 
 
 def limit_resources(cores=CPU_CORES):
@@ -65,9 +62,8 @@ def limit_resources(cores=CPU_CORES):
         k.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
         k.SetProcessAffinityMask.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
         h = k.GetCurrentProcess()
-        k.SetPriorityClass(h, 0x00000020)   # NORMAL: иначе при игре распознавание сильно тормозит
+        k.SetPriorityClass(h, 0x00000020)
         n = os.cpu_count() or 4
-        # у i5-12500H быстрые P-ядра это логические процессоры 0-7, остальные медленные E-ядра
         mask = (1 << min(n, cores * 2)) - 1
         k.SetProcessAffinityMask(h, mask)
     except Exception:
@@ -77,10 +73,10 @@ def limit_resources(cores=CPU_CORES):
 ADMIN_ID = CHAT_IDS[0]
 
 DASH = r"[-–—]"
-B0, B1 = r"(?<![A-Z0-9])", r"(?![A-Z0-9])"   # код не может быть куском более длинного слова
+B0, B1 = r"(?<![A-Z0-9])", r"(?![A-Z0-9])"
 CODE_RE = re.compile(B0 + rf"([A-Z0-9]{{4}})\s?{DASH}\s?([A-Z0-9]{{4}})\s?{DASH}\s?([A-Z0-9]{{4}})\s?{DASH}\s?([A-Z0-9]{{4}})" + B1)
 CODE_LOOSE = re.compile(B0 + rf"([A-Z0-9]{{4}})\s*{DASH}?\s*([A-Z0-9]{{4}})\s*{DASH}?\s*([A-Z0-9]{{4}})\s*{DASH}?\s*([A-Z0-9]{{4}})" + B1)
-REQUIRE_DIGIT = True   # в настоящем коде есть хотя бы одна цифра; слова из чата (OFFICIAL-CASE-BATTLE) отсеиваются
+REQUIRE_DIGIT = True
 ANCHOR_FULL = re.compile(rf"[A-Z0-9]{{2,5}}\s?{DASH}\s?[A-Z0-9]{{4}}\s?{DASH}\s?[A-Z0-9]{{2,5}}")
 ANCHOR_PART = re.compile(rf"[A-Z0-9]{{2,4}}\s?{DASH}\s?[A-Z0-9]{{3,4}}\s?{DASH}?")
 
@@ -90,7 +86,6 @@ API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 sent_codes = []
 
 
-# ---------- звук ----------
 def make_beep(freq=880, ms=180, vol=0.12):
     rate = 44100
     n = int(rate * ms / 1000)
@@ -120,7 +115,6 @@ def notify_sound():
     threading.Thread(target=_play, daemon=True).start()
 
 
-# ---------- коды ----------
 def similar(a, b):
     return SequenceMatcher(None, a, b).ratio()
 
@@ -129,14 +123,11 @@ def is_same_coupon(code):
     return any(similar(c, code) >= SAME for c in sent_codes[-6:])
 
 
-# куски названий скинов и сайта, которые не бывают группами настоящего кода
 GAME_WORDS = {"STAT", "TRAK", "AUTO", "CASE", "BATT", "OFFI", "CIAL", "SOUV", "KNIF", "GLOV", "DRAG", "LORE",
               "FACT", "NEW", "SKIN", "HYPE", "BEAS", "ASII"}
 
 
 def match_code(t, loose=False):
-    """Строгий формат XXXX-XXXX-XXXX-XXXX. Мягкий режим прощает потерю одного дефиса:
-    в тексте должно быть минимум 2 настоящих дефиса (иначе из слов вроде STATTRAK CZ75-AUTO собираются 'коды')."""
     cands = [m for m in CODE_RE.finditer(t)]
     if not cands and loose:
         cands = [m for m in CODE_LOOSE.finditer(t) if len(re.findall(DASH, m.group(0))) >= 2]
@@ -155,13 +146,10 @@ PARTIAL_RE = re.compile(B0 + rf"[A-Z0-9]{{3,4}}\s?{DASH}\s?[A-Z0-9]{{4}}\s?{DASH
 
 
 def mixed(t):
-    """В настоящем коде есть и буквы, и цифры (чисто цифровые номера и слова не подходят)."""
     return bool(re.search(r"[0-9]", t) and re.search(r"[A-Z]", t))
 
 
 def looks_like_code(t):
-    """Строка содержит кусок кода: группы 3-4 / 4 / 1-4 символа через дефисы, не внутри длинного слова.
-    Названия скинов (CZ75-AUTO), реквизиты (213965-3301-000) и слова чата сюда не проходят."""
     t = t.upper()
     for m in PARTIAL_RE.finditer(t):
         groups = re.findall(r"[A-Z0-9]+", m.group(0))
@@ -175,12 +163,10 @@ def is_anchor(t):
     return bool(ANCHOR_FULL.search(t) or ANCHOR_PART.fullmatch(t))
 
 
-# ---------- Телеграм: ошибки ----------
 _last_report = {}
 
 
 def explain(r=None, exc=None):
-    """Понятная причина ошибки. Возвращает (текст, критичная_ли_для_этого_ID)."""
     if exc is not None:
         if isinstance(exc, requests.exceptions.Timeout):
             return "таймаут: Телеграм не ответил вовремя", False
@@ -210,7 +196,6 @@ def explain(r=None, exc=None):
     return f"HTTP {code}: {desc}", False
 
 
-# ---------- платные подписчики (их ведёт subbot, хранятся в приватном Gist) ----------
 GIST_ID = os.environ.get("GIST_ID", "")
 GIST_TOKEN = os.environ.get("GIST_TOKEN", "")
 PAID_IDS = set()
@@ -220,7 +205,6 @@ _paid_first = True
 
 
 def refresh_paid():
-    """Читает список оплативших. Если Gist недоступен, остаётся прежний список."""
     global PAID_IDS, _paid_first
     first, _paid_first = _paid_first, False
     if not (GIST_ID and GIST_TOKEN):
@@ -241,7 +225,7 @@ def refresh_paid():
         now = time.time()
         new = {uid for uid, u in users.items() if u.get("until", 0) > now}
         for uid in new - PAID_IDS:
-            print(f"::add-mask::{uid}")   # прячем ID в логах GitHub Actions
+            print(f"::add-mask::{uid}")
         if first or new != PAID_IDS:
             print(f"Платных подписчиков: {len(new)}")
         PAID_IDS = new
@@ -256,11 +240,10 @@ def paid_loop():
 
 
 def recipients():
-    """Канал, если задан. Иначе бесплатные (CHAT_IDS) первыми, оплатившие в случайном порядке."""
     if CHANNEL_ID:
         return [CHANNEL_ID]
     paid = [p for p in PAID_IDS if p not in CHAT_IDS]
-    random.shuffle(paid)   # в очереди никто не оказывается всегда последним
+    random.shuffle(paid)
     return list(CHAT_IDS) + paid
 
 
@@ -268,10 +251,10 @@ def report_error(chat_id, label, reason):
     last_error[chat_id] = reason
     print(f"Telegram ОШИБКА [ID {chat_id}] {label}: {reason}")
     if not ERRORS_TO_ADMIN or chat_id == ADMIN_ID or (chat_id not in CHAT_IDS and chat_id != CHANNEL_ID):
-        return   # платные подписчики: только в лог (замаскирован), админа не дёргаем
+        return
     key = (chat_id, reason)
     now = time.time()
-    if now - _last_report.get(key, 0) < 60:   # не засыпаем отчётами
+    if now - _last_report.get(key, 0) < 60:
         return
     _last_report[key] = now
 
@@ -284,26 +267,57 @@ def report_error(chat_id, label, reason):
                 timeout=10,
             )
             if r.ok:
-                schedule_delete(ADMIN_ID, r)
+                remember_service(ADMIN_ID, r)
         except Exception:
             pass
     threading.Thread(target=_go, daemon=True).start()
 
 
-# ---------- Телеграм: отправка ----------
-SITE_URL = os.environ.get("SITE_URL") or "https://case-battle.cl/"   # актуальный адрес сайта (можно задать переменной SITE_URL)
+SITE_URL = os.environ.get("SITE_URL") or "https://case-battle.cl/"
 
 
 def with_site(data):
-    """Добавляет под сообщение кнопку со ссылкой на сайт."""
     d = dict(data)
     if SITE_URL:
         d["reply_markup"] = json.dumps({"inline_keyboard": [[{"text": "🎮 Открыть Case-Battle", "url": SITE_URL}]]})
     return d
 
 
+SERVICE_DELETE_AFTER = 3600
+_del_lock = threading.Lock()
+_del_log = None
+
+
+def remember(chat_id, message_id, delay):
+    global _del_log
+    if not (GIST_ID and GIST_TOKEN):
+        return
+    h = {"Authorization": f"Bearer {GIST_TOKEN}", "Accept": "application/vnd.github+json"}
+    url = f"https://api.github.com/gists/{GIST_ID}"
+    with _del_lock:
+        try:
+            if _del_log is None:
+                r = requests.get(url, headers=h, timeout=10)
+                r.raise_for_status()
+                f = r.json()["files"].get("watcher_msgs.json")
+                _del_log = json.loads(f["content"]) if f else []
+            now = time.time()
+            _del_log = [x for x in _del_log if now - x[2] < 47 * 3600]
+            _del_log.append([chat_id, message_id, int(now + delay)])
+            requests.patch(url, headers=h, timeout=10,
+                           json={"files": {"watcher_msgs.json": {"content": json.dumps(_del_log)}}}).raise_for_status()
+        except Exception as e:
+            print("Очередь удаления не записана:", type(e).__name__)
+
+
+def remember_service(chat_id, resp):
+    try:
+        remember(chat_id, resp.json()["result"]["message_id"], SERVICE_DELETE_AFTER)
+    except Exception:
+        pass
+
+
 def schedule_delete(chat_id, resp):
-    """Планирует удаление сообщения, которое только что отправил бот."""
     if not DELETE_AFTER:
         return
     try:
@@ -324,6 +338,7 @@ def schedule_delete(chat_id, resp):
     t = threading.Timer(DELETE_AFTER, _del)
     t.daemon = True
     t.start()
+    threading.Thread(target=remember, args=(chat_id, message_id, DELETE_AFTER), daemon=True).start()
 
 
 _slot_lock = threading.Lock()
@@ -331,7 +346,6 @@ _next_slot = 0.0
 
 
 def wait_slot():
-    """Выдаёт отправкам очередь: не чаще RATE в секунду на все потоки."""
     global _next_slot
     with _slot_lock:
         now = time.time()
@@ -341,14 +355,12 @@ def wait_slot():
 
 
 def pause_all(seconds):
-    """Telegram ответил 429: придерживаем всю очередь."""
     global _next_slot
     with _slot_lock:
         _next_slot = max(_next_slot, time.time() + seconds)
 
 
 def send_one(chat_id, method, data, files, label):
-    """Отправка одному ID. Возвращает (успех, критичная_ошибка, ответ)."""
     t0 = time.time()
     payload = dict(data)
     payload["chat_id"] = chat_id
@@ -360,12 +372,15 @@ def send_one(chat_id, method, data, files, label):
         except Exception as e:
             reason, fatal = explain(exc=e)
             errors += 1
-            if errors == 2:   # при таймауте или обрыве связи пробуем ещё раз
+            if errors == 2:
                 break
             print(f"Telegram [ID {chat_id}]: {label}: {reason}, повторяю")
             continue
         if r.ok:
-            schedule_delete(chat_id, r)
+            if label == "проверка при запуске":
+                threading.Thread(target=remember_service, args=(chat_id, r), daemon=True).start()
+            else:
+                schedule_delete(chat_id, r)
             if TG_LOG:
                 print(f"Telegram [ID {chat_id}]: {label} ушло за {time.time() - t0:.2f} с")
             return True, False, r
@@ -384,7 +399,6 @@ pool = ThreadPoolExecutor(max_workers=32)
 
 
 def broadcast(method, data, files=None, label="", fallback=None):
-    """Рассылка всем. Фото грузим один раз, дальше шлём по file_id: так намного быстрее."""
     def work(cid, data, files):
         ok, fatal, r = send_one(cid, method, with_site(data), files, label)
         if not ok and not fatal and fallback:
@@ -396,7 +410,7 @@ def broadcast(method, data, files=None, label="", fallback=None):
 
     def run():
         ids, d, f = recipients(), data, files
-        while ids and f:   # первая удачная загрузка даёт file_id
+        while ids and f:
             r = work(ids.pop(0), d, f)
             if r is not None:
                 try:
@@ -423,7 +437,6 @@ def make_jpg(img, width=900):
 
 
 def send_photo(code, img, correction=False):
-    """Одно сообщение: фото купона, а в подписи код."""
     caption = ("🔄 Уточнение:\n" if correction else "") + f"`{code}`" + variants(code)
     jpg = make_jpg(img)
     if not jpg:
@@ -440,7 +453,6 @@ def deliver(code, photo=None, correction=False, info=""):
     global found_count
     if not correction:
         found_count += 1
-    # 1) буфер обмена и звук сразу
     try:
         if pyperclip:
             pyperclip.copy(code)
@@ -448,7 +460,6 @@ def deliver(code, photo=None, correction=False, info=""):
         pass
     notify_sound()
     print(("УТОЧНЕНИЕ: " if correction else "НАЙДЕН: ") + code + (f"  ({info})" if info else ""))
-    # 2) в Телеграм
     if SEND_SCREENSHOT and photo is not None and not correction:
         threading.Thread(target=send_photo, args=(code, photo), daemon=True).start()
     else:
@@ -480,7 +491,6 @@ def keep_alive():
 
 
 def check_telegram():
-    """При запуске проверяет каждый ID и пишет, кто не получает."""
     results = {}
 
     def one(cid):
@@ -497,9 +507,7 @@ def check_telegram():
           + (f" | НЕ получают: {', '.join(bad)}" if bad else ""))
 
 
-# ---------- изображение ----------
 def timecode(page_url):
-    """Тайм-код из ссылки (?t=1h2m3s, ?t=754, ?t=754s) в секундах, иначе None."""
     m = re.search(r"[?&#](?:t|start)=(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s?)?(?=&|#|$)", page_url)
     if not m or not any(m.groups()):
         return None
@@ -508,14 +516,13 @@ def timecode(page_url):
 
 
 class StreamReader:
-    """В фоне читает стрим и хранит только самый свежий кадр."""
 
     def __init__(self, page_url):
         self.page_url = page_url
         self.frame = None
         self.stamp = 0.0
-        self.played = 0.0    # сколько секунд записи уже просмотрено
-        self.ever = False    # подключались ли хоть раз
+        self.played = 0.0
+        self.ever = False
         threading.Thread(target=self._run, daemon=True).start()
 
     def _resolve(self):
@@ -534,20 +541,19 @@ class StreamReader:
                 cmd = [imageio_ffmpeg.get_ffmpeg_exe(), "-loglevel", "quiet", "-nostdin"]
                 start = timecode(self.page_url)
                 vod = start is not None or "/videos/" in self.page_url
-                if vod:   # запись: начинаем с тайм-кода и играем с обычной скоростью
+                if vod:
                     pos = (start or 0) + int(self.played)
                     cmd += ["-re", "-ss", str(pos)]
                     if ".m3u8" in url:
                         cmd += ["-live_start_index", "0"]
                     print(f"Запись: смотрю с {pos // 3600}:{pos % 3600 // 60:02d}:{pos % 60:02d}")
                 elif ".m3u8" in url:
-                    cmd += ["-live_start_index", "-1"]   # ближе к прямому эфиру
+                    cmd += ["-live_start_index", "-1"]
                 cmd += ["-i", url, "-an",
                         "-vf", f"fps={FPS},scale={FRAME_W}:{FRAME_H}",
                         "-pix_fmt", "bgr24", "-f", "rawvideo", "-"]
                 proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
                 size = FRAME_W * FRAME_H * 3
-                # если поток завис, перезапускаем ffmpeg
                 started = time.time()
 
                 def watchdog(pr=proc):
@@ -583,7 +589,6 @@ def crop_frame(frame):
 
 
 def blue_text(img):
-    """Синий текст -> чёрный на белом."""
     hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
     mask = cv2.inRange(hsv, (95, 90, 90), (130, 255, 255))
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
@@ -591,7 +596,6 @@ def blue_text(img):
 
 
 def orange_trigger(frame):
-    """Дешёвая проверка: есть ли на экране оранжевая плашка КУПОН."""
     small = cv2.resize(frame, None, fx=0.25, fy=0.25, interpolation=cv2.INTER_AREA)
     hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
     mask = cv2.inRange(hsv, (8, 170, 190), (28, 255, 255))
@@ -599,7 +603,6 @@ def orange_trigger(frame):
 
 
 def banner_box(frame):
-    """Рамка вокруг оранжевой плашки (вправо до края кадра, там код у белых купонов)."""
     small = cv2.resize(frame, None, fx=0.25, fy=0.25, interpolation=cv2.INTER_AREA)
     hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
     mask = cv2.inRange(hsv, (8, 170, 190), (28, 255, 255))
@@ -629,9 +632,8 @@ def photo_crop(frame, bbox):
     return frame[cy1:cy2, cx1:cx2]
 
 
-# ---------- распознавание ----------
 def make_ocr():
-    try:   # потоков столько же, сколько ядер, иначе они мешают друг другу
+    try:
         ocr = RapidOCR(intra_op_num_threads=CPU_CORES, inter_op_num_threads=1)
     except Exception:
         ocr = RapidOCR()
@@ -675,7 +677,6 @@ def join_items(items):
 
 
 def group_line(anchor, items):
-    """Собирает в одну строку куски кода, которые распознались раздельно."""
     box = [anchor[0], anchor[1], anchor[2], anchor[3]]
     h = anchor[3] - anchor[1]
     cy = (anchor[1] + anchor[3]) / 2
@@ -699,7 +700,6 @@ def group_line(anchor, items):
 
 
 def read_frame(ocr, frame):
-    """Обычный проход, затем (если не вышло) синий фильтр. Возвращает (код|None, рамка|None)."""
     seen_bbox = None
     for mk in (None, blue_text):
         img = frame if mk is None else mk(frame)
@@ -710,7 +710,7 @@ def read_frame(ocr, frame):
             continue
         items = to_items(res)
         anchors = sorted((i for i in items if is_anchor(i[4])), key=lambda i: i[0] - i[2])
-        for best in anchors:   # от самых широких к узким; подвал сайта и названия скинов пропускаем
+        for best in anchors:
             bbox, texts = group_line(best, items)
             line = join_items(texts)
             code = match_code(line, loose=True)
@@ -721,18 +721,16 @@ def read_frame(ocr, frame):
     return None, seen_bbox
 
 
-resolved = set()   # коды, где похожие символы уверенно определены по форме
+resolved = set()
 
 
-# группы символов, которые распознаватель путает между собой
 CONFUSE = ["0ODQ", "1IL7", "8B", "5S", "2Z", "6G", "UV", "CG", "EF", "MN"]
-FONT_FILES = [r"C:\Windows\Fonts\calibri.ttf",          # шрифт кода на полноэкранном купоне
+FONT_FILES = [r"C:\Windows\Fonts\calibri.ttf",
               "/usr/share/fonts/truetype/crosextra/Carlito-Regular.ttf"]
 _templates = {}
 
 
 def normalize(mask):
-    """Обрезает символ по краям и приводит к одному размеру; возвращает (картинка, ширина/высота)."""
     ys, xs = np.nonzero(mask > 127)
     m = mask[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
     img = cv2.resize(m, (40, 60), interpolation=cv2.INTER_AREA).astype(np.float32) / 255
@@ -752,7 +750,6 @@ def templates():
 
 
 def fix_chars(zone, code):
-    """Перепроверяет похожие символы, сравнивая их с эталонами шрифта. Если не уверен, не трогает."""
     known = templates()
     if not known:
         return code
@@ -789,7 +786,6 @@ def fix_chars(zone, code):
 
 
 def read_fast(ocr, frame):
-    """Полноэкранный купон: место кода известно, поэтому без поиска текста, только чтение строки."""
     H, W = frame.shape[:2]
     l, t, r, b = FAST_ZONE
     x1, y1, x2, y2 = int(W * l), int(H * t), int(W * r), int(H * b)
@@ -802,14 +798,13 @@ def read_fast(ocr, frame):
         text = " ".join(str(v) for row in res for v in row if isinstance(v, str)).upper()
         if DEBUG:
             print("быстрое чтение:", text)
-        code = match_code(text)   # только строгий формат с дефисами
+        code = match_code(text)
         if code:
             return fix_chars(zone, code), (x1, y1, x2, y2)
     return None, None
 
 
 def glyph_boxes(img_bgr):
-    """Находит 16 символов кода (без дефисов) на вырезке; пробует маску оранжевого, синего и яркость."""
     H = img_bgr.shape[0]
     hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
     gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
@@ -830,8 +825,6 @@ def glyph_boxes(img_bgr):
 
 
 def fix_zero_o(frame, bbox, code):
-    """0 и O: цифра у́же круглой буквы. Сравниваем ширину символа с шириной цифр в этом же коде.
-    Если не удалось уверенно, код не меняется (останется подсказка с двумя вариантами)."""
     if code in resolved or ("0" not in code and "O" not in code):
         return code
     try:
@@ -864,7 +857,6 @@ def fix_zero_o(frame, bbox, code):
 
 
 def variants(code):
-    """O и 0 на купоне почти одинаковы: даём оба написания."""
     if code in resolved or ("0" not in code and "O" not in code):
         return ""
     alt = [code.replace("0", "O"), code.replace("O", "0")]
@@ -872,36 +864,35 @@ def variants(code):
 
 
 def read_smart(ocr, frame, trig):
-    """Если видна оранжевая плашка, читаем только область вокруг неё; иначе весь кадр."""
     if trig:
         box = banner_box(frame)
         if box:
             x1, y1, x2, y2 = box
             code, b = read_frame(ocr, frame[y1:y2, x1:x2])
             bbox = (b[0] + x1, b[1] + y1, b[2] + x1, b[3] + y1) if b else None
-            if bbox:   # код виден в вырезке: весь кадр не читаем, пробуем на следующем
+            if bbox:
                 return code, bbox
     return read_frame(ocr, frame)
 
 
-# ---------- тревоги, статус и итог ----------
-NO_START = 45 * 60    # столько ждём первый кадр (бот стартует за 30 минут до стрима)
-NO_FRAMES = 5 * 60    # столько без новых кадров считаем обрывом
+NO_START = 45 * 60
+NO_FRAMES = 5 * 60
 found_count = 0
-missed = {}        # ID -> Counter(причина: сколько раз код не дошёл)
-last_error = {}    # ID -> последняя причина ошибки
+missed = {}
+last_error = {}
 watch_started = 0.0
 
 
 def tell_admin(text):
     try:
-        session.post(f"{API}/sendMessage", data={"chat_id": ADMIN_ID, "text": text}, timeout=10)
+        r = session.post(f"{API}/sendMessage", data={"chat_id": ADMIN_ID, "text": text}, timeout=10)
+        if r.ok:
+            remember_service(ADMIN_ID, r)
     except Exception as e:
         print("Не удалось написать админу:", type(e).__name__)
 
 
 def write_status(running, stamp):
-    """Кладёт status.json в тот же Gist, чтобы subbot мог ответить на /bot."""
     if not (GIST_ID and GIST_TOKEN):
         return
     data = {"running": running, "updated": time.time(), "last_frame": stamp, "found": found_count}
@@ -945,7 +936,6 @@ def finish():
     tell_admin(f"📊 Слежка завершена\nКупонов найдено: {found_count}\nНе дошло:\n{report}"[:4000])
 
 
-# ---------- главный цикл ----------
 def main():
     global watch_started
     if not BOT_TOKEN or not CHAT_IDS:
@@ -989,7 +979,7 @@ def main():
             if DEADLINE and now > DEADLINE:
                 print("Время смены вышло, завершаюсь.")
                 sys.exit(0)
-            if reader.stamp and now - reader.stamp > END_AFTER:   # stamp=0 пока не пришёл ни один кадр
+            if reader.stamp and now - reader.stamp > END_AFTER:
                 print("Стрим закончился, завершаюсь.")
                 sys.exit(0)
             if now < hold_until:
@@ -1012,7 +1002,7 @@ def main():
                 if trig_since is None:
                     trig_since = now
                 last_trig = now
-            elif now - last_trig > 2.0:   # короткое мигание не считается новой плашкой
+            elif now - last_trig > 2.0:
                 trig_since = None
             if not USE_COLOR:
                 interval = FULL_SCAN
@@ -1039,7 +1029,7 @@ def main():
                 t0 = time.time()
                 code, bbox = read_smart(ocr, frame, trig)
                 t_scan = time.time() - t0
-                last_scan = time.time()   # паузу считаем от КОНЦА скана, иначе долгие сканы идут подряд
+                last_scan = time.time()
                 if SCAN_LOG:
                     print(f"скан: плашка={'да' if trig else 'нет'}, {t_scan:.2f} с, код={code or '-'}")
 
@@ -1056,7 +1046,7 @@ def main():
                 continue
             unread = 0
             if bbox is not None:
-                code = fix_zero_o(frame, bbox, code)   # сразу рабочий вариант 0/O, без подсказки "если не подошёл"
+                code = fix_zero_o(frame, bbox, code)
 
             if is_same_coupon(code):
                 if cur and now < cur["until"]:
@@ -1072,7 +1062,7 @@ def main():
                     hold_until = time.time() + 3.0
                 continue
 
-            cv2.imwrite("last_coupon.png", frame)   # полный кадр: по нему настраивается быстрая зона
+            cv2.imwrite("last_coupon.png", frame)
             H, W = frame.shape[:2]
             print("место кода: " + ", ".join(f"{v:.3f}" for v in
                   (bbox[0] / W, bbox[1] / H, bbox[2] / W, bbox[3] / H)))
