@@ -1,11 +1,6 @@
 name: watch
 
 on:
-  schedule:
-    # Время в UTC (МСК = UTC+3). GitHub может запускать с опозданием до 10-30 мин, поэтому старт с запасом.
-    - cron: "17 11 * * 4"   # чт: запуск заранее, старт слежки в 17:30 МСК
-    - cron: "17 7 * * 0"    # вс: запуск заранее, старт слежки в 13:30 МСК
-    - cron: "45 17 * * 4"   # тест
   workflow_dispatch:
     inputs:
       stream_url:
@@ -24,22 +19,10 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  WINDOW_HOURS: "5"       # макс. часов работы за смену (чт до ~22:30 МСК, вс до ~18:30 МСК); раньше выключится сам, когда стрим кончится
+  WINDOW_HOURS: "5"
 
 jobs:
-  wait:   # отдельный job, чтобы ожидание не съедало 6 часов слежки
-    runs-on: ubuntu-latest
-    timeout-minutes: 200
-    steps:
-      - name: Дождаться времени старта
-        if: github.event_name == 'schedule'
-        run: |
-          if [ "${{ github.event.schedule }}" = "17 11 * * 4" ]; then T="14:30"; else T="10:30"; fi
-          S=$(( $(date -u -d "$T" +%s) - $(date +%s) ))
-          if [ "$S" -gt 0 ]; then echo "Жду $((S / 60)) мин"; sleep "$S"; fi
-
   run:
-    needs: wait
     runs-on: ubuntu-latest
     timeout-minutes: 358
     steps:
@@ -86,7 +69,6 @@ jobs:
           echo "rc=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
 
       - name: Продолжить в новом запуске, если смена ещё идёт
-        # 124 = упёрлись в лимит 6 часов; 0 = бот сам закончил (стрим кончился или вышло время)
         if: ${{ steps.watch.outputs.rc == '124' && !cancelled() }}
         env:
           GH_TOKEN: ${{ github.token }}
