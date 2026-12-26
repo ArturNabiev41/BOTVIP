@@ -988,7 +988,6 @@ def site_check(page):
     new = site_from_page(page)
     if not new or new == store.data.get("site_seen"):
         return
-    first = "site_seen" not in store.data
     changed = new != site_url().rstrip("/").lower()
     with store.lock:
         store.data["site_seen"] = new
@@ -996,13 +995,8 @@ def site_check(page):
     store.touch()
     if not changed:
         return
-    text = (f"⚠️ <b>У Case-Battle новый адрес:</b>\n{new}\n\n"
-            f"Источник: t.me/{PROMO_CHANNEL}. Не переходите по ссылкам из других мест.")
-    if first:
-        send(ADMIN_ID, text, keep=True)
-        return
     for chat in promo_targets():
-        send(chat, text, keep=True)
+        send(chat, new, keep=True)
         time.sleep(0.05)
 
 
