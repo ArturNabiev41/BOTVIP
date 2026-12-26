@@ -802,6 +802,8 @@ def on_message(m):
         cmd = "/start"
     if cmd == "/pay":
         return send_menu(uid, "Выбери способ оплаты:", pay_kb(False))
+    if has_access(uid):
+        unban(uid)
     kb = channel_kb() if has_access(uid) else []
     if cmd == "/status":
         return send_menu(uid, status_text(uid), kb + ([] if uid in FREE_IDS else pay_kb(False)))
@@ -880,7 +882,15 @@ def channel_kb():
     return [[{"text": "📢 Канал с кодами", "url": link}]] if link else []
 
 
+def unban(uid):
+    if CHANNEL_ID and str(uid) != ADMIN_ID:
+        r = tg("unbanChatMember", chat_id=CHANNEL_ID, user_id=uid, only_if_banned="true")
+        if not r.get("ok"):
+            log("unban:", r.get("description"))
+
+
 def send_channel_link(uid):
+    unban(uid)
     kb = channel_kb()
     if kb:
         send(uid, "Вступи в канал с кодами (заявка одобрится сама):", kb, keep=True)
