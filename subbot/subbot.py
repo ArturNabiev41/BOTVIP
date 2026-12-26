@@ -1180,7 +1180,8 @@ def support_relay(m):
     if first:
         r = send(ADMIN_ID, f"Управление <code>{uid}</code>:",
                  [[{"text": "🔇 1 час", "callback_data": f"mute:{uid}:60"},
-                   {"text": "🔇 сутки", "callback_data": f"mute:{uid}:1440"}]])
+                   {"text": "🔇 сутки", "callback_data": f"mute:{uid}:1440"}],
+                  [{"text": "❌ Завершить чат", "callback_data": f"end:{uid}"}]])
         support_mark(uid, ADMIN_ID, r)
 
 
@@ -1203,7 +1204,7 @@ def on_message(m):
 
 def on_callback(c):
     uid, data = str(c["from"]["id"]), str(c.get("data", ""))
-    if uid != ADMIN_ID or not data.startswith(("chat_", "mute:", "unmute:")):
+    if uid != ADMIN_ID or not data.startswith(("chat_", "mute:", "unmute:", "end:")):
         return _on_callback(c)
     note = "Готово"
     if data.startswith("chat_"):
@@ -1214,6 +1215,9 @@ def on_callback(c):
         text, kb = chat_panel()
         tg("editMessageText", chat_id=ADMIN_ID, message_id=c["message"]["message_id"],
            text=text, parse_mode="HTML", reply_markup={"inline_keyboard": kb})
+    elif data.startswith("end:"):
+        support_end(data.split(":", 1)[1], by_admin=True)
+        note = "Чат завершён"
     elif data.startswith("mute:"):
         _, target, minutes = data.split(":")
         mute(target, int(minutes))
