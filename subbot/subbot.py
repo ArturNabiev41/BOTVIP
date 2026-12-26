@@ -933,6 +933,89 @@ def remind_once():
         store.touch()
 
 
+PROMO_CHANNEL = os.environ.get("PROMO_CHANNEL", "casebattle_official")
+PROMO_EVERY = 20
+STARS = "*＊✱✳"
+PROMO_RE = re.compile(r"(?<![A-Z0-9*-])[A-Z0-9*]{4}(?:-[A-Z0-9*]{4}){3}(?![A-Z0-9*-])")
+
+
+def promo_codes(page):
+    found = []
+    for body in re.findall(r'<div class="tgme_widget_message_text[^"]*"[^>]*>(.*?)</div>', page, re.S):
+        text = html.unescape(re.sub(r"<[^>]+>", "", re.sub(r"<br\s*/?>", "\n", body)))
+        text = re.sub("[\ufe0f\u20e3]", "", text)
+        text = re.sub(f"[{re.escape(STARS)}]", "*", text)
+        text = re.sub("[‐‑‒–—]", "-", text).upper()
+        for line in text.split("\n"):
+            if "ЗАКОНЧ" in line:
+                continue
+            for code in PROMO_RE.findall(line):
+                if any(c.isdigit() or c == "*" for c in code):
+                    found.append(code)
+    return found
+
+
+def promo_variants(code):
+    if code.count("*") > 2:
+        return [code]
+    out = [code]
+    while "*" in out[0]:
+        out = [c.replace("*", str(d), 1) for c in out for d in range(10)]
+    return out
+
+
+def promo_send(code):
+    variants = promo_variants(code)
+    text = "🎁 <b>Промокод из канала Case-Battle</b>\n"
+    if "*" in code:
+        text += f"Загадка: <code>{code}</code>\nВарианты:\n"
+    text += "\n".join(f"<code>{v}</code>" for v in variants)
+    if CHANNEL_ID:
+        ids = [CHANNEL_ID]
+    else:
+        users = [u for u in list(store.data["users"]) if is_active(u) and u not in FREE_IDS]
+        ids = FREE_IDS + users
+    for chat in ids:
+        r = send(chat, text)
+        if r.get("ok"):
+            message_id = r["result"]["message_id"]
+            with store.lock:
+                for x in store.data.get("delete_queue", []):
+                    if x.get("message_id") == message_id and str(x.get("chat_id")) == str(chat):
+                        x["delete_at"] = int(time.time()) + 300
+                store.dirty = True
+        time.sleep(0.05)
+
+
+def promo_check():
+    r = requests.get(f"https://t.me/s/{PROMO_CHANNEL}", timeout=20)
+    r.raise_for_status()
+    codes = promo_codes(r.text)
+    seen = store.data.get("promo_seen")
+    if seen is None:
+        if "tgme_widget_message_text" not in r.text:
+            return log("promo: постов на странице нет")
+        with store.lock:
+            store.data["promo_seen"] = codes
+        store.touch()
+        return log(f"promo: слежу за каналом, старых кодов: {len(codes)}")
+    for code in dict.fromkeys(codes):
+        if code not in seen:
+            with store.lock:
+                store.data["promo_seen"] = (store.data["promo_seen"] + [code])[-200:]
+            store.touch()
+            promo_send(code)
+
+
+def promo_watch():
+    while True:
+        try:
+            promo_check()
+        except Exception as e:
+            log("promo:", type(e).__name__)
+        time.sleep(PROMO_EVERY)
+
+
 def reminders():
     while True:
         time.sleep(600)
@@ -1121,6 +1204,7 @@ def main():
     threading.Thread(target=store.flusher, daemon=True).start()
     threading.Thread(target=cleanup_messages, daemon=True).start()
     threading.Thread(target=reminders, daemon=True).start()
+    threading.Thread(target=promo_watch, daemon=True).start()
     if CRYPTO_TOKEN:
         me = crypto_call("getMe")
         log("CryptoBot подключён:" if me else "CryptoBot: токен не принят, проверь CRYPTO_TOKEN/CRYPTO_HOST", me or "")
