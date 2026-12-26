@@ -965,19 +965,62 @@ def promo_variants(code):
     return out
 
 
+SITE_RE = re.compile(r"https://(?:www\.)?case-battle\.[a-z]{2,10}(?![\w.-])", re.I)
+
+
+def site_url():
+    return store.data.get("site_url") or SITE_URL
+
+
+def site_from_page(page):
+    found = None
+    for body in re.findall(r'<div class="tgme_widget_message_text[^"]*"[^>]*>(.*?)</div>', page, re.S):
+        text = html.unescape(re.sub(r"<[^>]+>", "", re.sub(r"<br\s*/?>", "\n", body)))
+        low = text.lower()
+        if "адрес" in low and ("официальн" in low or "новый" in low):
+            links = SITE_RE.findall(text)
+            if links:
+                found = links[-1].lower()
+    return found
+
+
+def site_check(page):
+    new = site_from_page(page)
+    if not new or new == store.data.get("site_seen"):
+        return
+    first = "site_seen" not in store.data
+    changed = new != site_url().rstrip("/").lower()
+    with store.lock:
+        store.data["site_seen"] = new
+        store.data["site_url"] = new
+    store.touch()
+    if not changed:
+        return
+    text = (f"⚠️ <b>У Case-Battle новый адрес:</b>\n{new}\n\n"
+            f"Источник: t.me/{PROMO_CHANNEL}. Не переходите по ссылкам из других мест.")
+    if first:
+        send(ADMIN_ID, text, keep=True)
+        return
+    for chat in promo_targets():
+        send(chat, text, keep=True)
+        time.sleep(0.05)
+
+
+def promo_targets():
+    if CHANNEL_ID:
+        return [CHANNEL_ID]
+    users = [u for u in list(store.data["users"]) if is_active(u) and u not in FREE_IDS]
+    return FREE_IDS + users
+
+
 def promo_send(code):
     variants = promo_variants(code)
     text = "🎁 <b>Промокод из канала Case-Battle</b>\n"
     if "*" in code:
         text += f"Загадка: <code>{code}</code>\nВарианты:\n"
     text += "\n".join(f"<code>{v}</code>" for v in variants)
-    if CHANNEL_ID:
-        ids = [CHANNEL_ID]
-    else:
-        users = [u for u in list(store.data["users"]) if is_active(u) and u not in FREE_IDS]
-        ids = FREE_IDS + users
-    for chat in ids:
-        r = send(chat, text, [[{"text": "🎮 Открыть Case-Battle", "url": SITE_URL}]])
+    for chat in promo_targets():
+        r = send(chat, text, [[{"text": "🎮 Открыть Case-Battle", "url": site_url()}]])
         if r.get("ok"):
             message_id = r["result"]["message_id"]
             with store.lock:
@@ -991,6 +1034,7 @@ def promo_send(code):
 def promo_check():
     r = requests.get(f"https://t.me/s/{PROMO_CHANNEL}", timeout=20)
     r.raise_for_status()
+    site_check(r.text)
     codes = promo_codes(r.text)
     seen = store.data.get("promo_seen")
     if seen is None:
