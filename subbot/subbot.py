@@ -805,7 +805,23 @@ def on_message(m):
     kb = channel_kb() if has_access(uid) else []
     if cmd == "/status":
         return send_menu(uid, status_text(uid), kb + ([] if uid in FREE_IDS else pay_kb(False)))
-    send_menu(uid, start_text() + "\n\n" + status_text(uid), kb + ([] if uid in FREE_IDS else pay_kb()))
+    text = start_text() + "\n\n" + status_text(uid)
+    buttons = kb + ([] if uid in FREE_IDS else pay_kb())
+    if cmd != "/start":
+        return send_menu(uid, text, buttons)
+    send_welcome(uid, text, buttons)
+
+
+def send_welcome(uid, text, kb):
+    r = send(uid, text, kb, keep=True)
+    if r.get("ok"):
+        with store.lock:
+            welcome = store.data.setdefault("welcome", {})
+            old = welcome.get(str(uid))
+            welcome[str(uid)] = r["result"]["message_id"]
+        store.touch()
+        if old:
+            delete_msg(uid, old)
 
 
 def on_callback(c):
