@@ -241,6 +241,10 @@ ADMIN_COMMANDS = USER_COMMANDS + [
     {"command": "list", "description": "Подписчики и статистика"},
     {"command": "send", "description": "Рассылка: текст"},
     {"command": "bot", "description": "Работает ли слежка"},
+    {"command": "chat", "description": "Поддержка: включить или остановить"},
+    {"command": "close", "description": "Завершить чат: ID"},
+    {"command": "mute", "description": "Замьютить: ID минуты"},
+    {"command": "unmute", "description": "Размьютить: ID"},
 ]
 ALIASES = {"/add": "/grant", "/del": "/revoke", "/check": "/pending", "/pays": "/payments", "/send": "/broadcast"}
 
