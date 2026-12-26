@@ -935,6 +935,7 @@ def remind_once():
 
 PROMO_CHANNEL = os.environ.get("PROMO_CHANNEL", "casebattle_official")
 PROMO_EVERY = 20
+SITE_URL = os.environ.get("SITE_URL") or "https://case-battle.cl/"
 STARS = "*＊✱✳"
 PROMO_RE = re.compile(r"(?<![A-Z0-9*-])[A-Z0-9*]{4}(?:-[A-Z0-9*]{4}){3}(?![A-Z0-9*-])")
 
@@ -976,7 +977,7 @@ def promo_send(code):
         users = [u for u in list(store.data["users"]) if is_active(u) and u not in FREE_IDS]
         ids = FREE_IDS + users
     for chat in ids:
-        r = send(chat, text)
+        r = send(chat, text, [[{"text": "🎮 Открыть Case-Battle", "url": SITE_URL}]])
         if r.get("ok"):
             message_id = r["result"]["message_id"]
             with store.lock:
