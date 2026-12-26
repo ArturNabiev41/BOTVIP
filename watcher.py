@@ -221,7 +221,10 @@ def refresh_paid():
                 print("Платные подписчики: в Gist нет файла subscribers.json")
             return
         txt = requests.get(f["raw_url"], headers=h, timeout=20).text if f.get("truncated") else f["content"]
-        users = json.loads(txt or "{}").get("users", {})
+        data = json.loads(txt or "{}")
+        global SITE_URL
+        SITE_URL = data.get("site_url") or SITE_URL
+        users = data.get("users", {})
         now = time.time()
         new = {uid for uid, u in users.items() if u.get("until", 0) > now}
         for uid in new - PAID_IDS:
