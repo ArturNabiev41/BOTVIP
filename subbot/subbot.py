@@ -861,22 +861,18 @@ def has_access(uid):
     return str(uid) in FREE_IDS or is_active(uid)
 
 
+invite = {}
+
+
 def channel_link():
-    link = store.data.get("invite_link")
-    if link and store.data.get("invite_channel") == CHANNEL_ID:
-        r = tg("editChatInviteLink", chat_id=CHANNEL_ID, invite_link=link, creates_join_request="true")
-        dead = r.get("result", {}).get("is_revoked") if r.get("ok") else r.get("error_code") == 400
-        if dead:
-            link = None
-    if not link or store.data.get("invite_channel") != CHANNEL_ID:
+    if invite.get("channel") != CHANNEL_ID:
         r = tg("createChatInviteLink", chat_id=CHANNEL_ID, creates_join_request="true")
         if not r.get("ok"):
+            log("InviteLink не создана:", r.get("description"))
             return None
-        link = r["result"]["invite_link"]
-        with store.lock:
-            store.data["invite_link"], store.data["invite_channel"] = link, CHANNEL_ID
-        store.touch()
-    return link
+        invite["link"], invite["channel"] = r["result"]["invite_link"], CHANNEL_ID
+        log("InviteLink создана заново")
+    return invite["link"]
 
 
 def channel_kb():
