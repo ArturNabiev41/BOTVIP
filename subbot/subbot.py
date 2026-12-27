@@ -264,7 +264,7 @@ def start_text():
         t += f"\n• <b>{PRICE_RUB} ₽</b> криптой (USDT, TON и др., по текущему курсу)"
     if KASPI_ON:
         t += f"\n• <b>{PRICE_KZT} ₸</b> переводом на Kaspi (для Казахстана)"
-    return t + "\nКоды со стрима удаляются через 3 минуты, из канала Case-Battle через 5 минут."
+    return t + "\nКоды со стрима удаляются через 7 минут, из канала Case-Battle через 10 минут."
 
 
 def credit(uid, key, info, frm=None):
@@ -1053,7 +1053,7 @@ def promo_send(code):
             with store.lock:
                 for x in store.data.get("delete_queue", []):
                     if x.get("message_id") == message_id and str(x.get("chat_id")) == str(chat):
-                        x["delete_at"] = int(time.time()) + 300
+                        x["delete_at"] = int(time.time()) + 600
                 store.dirty = True
         time.sleep(0.05)
 
