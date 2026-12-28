@@ -52,7 +52,7 @@ TG_LOG = True
 SCAN_LOG = True
 DEBUG = False
 USE_COLOR = False
-FULL_SCAN = 1.5
+FULL_SCAN = 0.3
 
 
 def limit_resources(cores=CPU_CORES):
@@ -286,6 +286,9 @@ def with_site(data):
     rows = [[{"text": f"📋 {c}", "copy_text": {"text": c}}] for c in codes]
     if SITE_URL:
         rows.append([{"text": "🎮 Открыть Case-Battle", "url": SITE_URL}])
+    if codes:
+        key = "caption" if "caption" in d else "text"
+        d[key] = "🔄 Уточнение, жми на код:" if "Уточнение" in text else "🎟 Купон, жми на код:"
     if rows:
         d["reply_markup"] = json.dumps({"inline_keyboard": rows})
     return d
@@ -444,17 +447,11 @@ def make_jpg(img, width=900):
     return buf.tobytes() if ok else None
 
 
-def send_photo(code, img, correction=False):
-    caption = ("🔄 Уточнение:\n" if correction else "") + f"`{code}`" + variants(code)
+def send_photo(img):
     jpg = make_jpg(img)
-    if not jpg:
-        print("Ошибка: не удалось закодировать фото, шлю текстом")
-        send_text(caption)
-        return
-    broadcast("sendPhoto",
-              {"caption": caption, "parse_mode": "Markdown"},
-              {"photo": ("code.jpg", jpg)},
-              label="фото с кодом", fallback=caption)
+    if jpg:
+        broadcast("sendPhoto", {"caption": "📷 Кадр со стрима"}, {"photo": ("code.jpg", jpg)},
+                  label="фото купона")
 
 
 def deliver(code, photo=None, correction=False, info=""):
@@ -468,11 +465,10 @@ def deliver(code, photo=None, correction=False, info=""):
         pass
     notify_sound()
     print(("УТОЧНЕНИЕ: " if correction else "НАЙДЕН: ") + code + (f"  ({info})" if info else ""))
+    title = "🔄 Уточнение:\n" if correction else ""
+    send_text(f"{title}`{code}`" + variants(code))
     if SEND_SCREENSHOT and photo is not None and not correction:
-        threading.Thread(target=send_photo, args=(code, photo), daemon=True).start()
-    else:
-        title = "🔄 Уточнение:\n" if correction else ""
-        threading.Thread(target=send_text, args=(f"{title}`{code}`" + variants(code),), daemon=True).start()
+        threading.Thread(target=send_photo, args=(photo.copy(),), daemon=True).start()
 
 
 def send_unread(photo):
@@ -707,11 +703,31 @@ def group_line(anchor, items):
     return tuple(box), texts
 
 
+DET_SCALE = 0.5
+
+
+def ocr_lines(ocr, img):
+    small = cv2.resize(img, None, fx=DET_SCALE, fy=DET_SCALE, interpolation=cv2.INTER_AREA)
+    boxes, _ = ocr(small, use_det=True, use_cls=False, use_rec=False)
+    H, W = img.shape[:2]
+    lines = []
+    for box in boxes or []:
+        pts = np.array(box, np.float32) / DET_SCALE
+        x1, y1 = (max(0, int(v)) for v in pts.min(axis=0))
+        x2, y2 = min(W, int(pts[:, 0].max()) + 1), min(H, int(pts[:, 1].max()) + 1)
+        if x2 - x1 < 20 or y2 - y1 < 8:
+            continue
+        res, _ = ocr(img[y1:y2, x1:x2], use_det=False, use_cls=False, use_rec=True)
+        if res:
+            lines.append((pts.tolist(), res[0][0]))
+    return lines
+
+
 def read_frame(ocr, frame):
     seen_bbox = None
     for mk in (None, blue_text):
         img = frame if mk is None else mk(frame)
-        res, _ = ocr(img, use_cls=False)
+        res = ocr_lines(ocr, img)
         if DEBUG:
             print("OCR:", " | ".join(str(r[1]) for r in (res or []))[:250])
         if not res:
@@ -826,7 +842,7 @@ def glyph_boxes(img_bgr):
         if len(boxes) < 16:
             continue
         hmax = float(np.percentile([b[3] for b in boxes], 75))
-        chars = sorted((b for b in boxes if 0.8 * hmax <= b[3] <= 1.15 * hmax), key=lambda b: b[0])
+        chars = sorted((b for b in boxes if 0.8 * hmax <= b[3] <= 1.35 * hmax), key=lambda b: b[0])
         if len(chars) == 16:
             return chars
     return None
