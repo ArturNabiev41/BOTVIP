@@ -281,8 +281,13 @@ SITE_URL = os.environ.get("SITE_URL") or "https://case-battle.cl/"
 
 def with_site(data):
     d = dict(data)
+    text = d.get("caption") or d.get("text") or ""
+    codes = re.findall(r"`([A-Z0-9]{4}(?:-[A-Z0-9]{4}){3})`", text)
+    rows = [[{"text": f"📋 {c}", "copy_text": {"text": c}}] for c in codes]
     if SITE_URL:
-        d["reply_markup"] = json.dumps({"inline_keyboard": [[{"text": "🎮 Открыть Case-Battle", "url": SITE_URL}]]})
+        rows.append([{"text": "🎮 Открыть Case-Battle", "url": SITE_URL}])
+    if rows:
+        d["reply_markup"] = json.dumps({"inline_keyboard": rows})
     return d
 
 
