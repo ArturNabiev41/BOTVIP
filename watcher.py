@@ -289,6 +289,9 @@ def with_site(data):
     if codes:
         key = "caption" if "caption" in d else "text"
         d[key] = "🔄 Уточнение, жми на код:" if "Уточнение" in text else "🎟 Купон, жми на код:"
+        if key == "caption":
+            d.pop("caption", None)
+            d.pop("parse_mode", None)
     if rows:
         d["reply_markup"] = json.dumps({"inline_keyboard": rows})
     return d
@@ -447,11 +450,13 @@ def make_jpg(img, width=900):
     return buf.tobytes() if ok else None
 
 
-def send_photo(img):
+def send_code_with_photo(img, text):
     jpg = make_jpg(img)
-    if jpg:
-        broadcast("sendPhoto", {"caption": "📷 Кадр со стрима"}, {"photo": ("code.jpg", jpg)},
-                  label="фото купона")
+    if not jpg:
+        send_text(text)
+        return
+    broadcast("sendPhoto", {"caption": text, "parse_mode": "Markdown"}, {"photo": ("code.jpg", jpg)},
+              label="фото с кодом", fallback=text)
 
 
 def deliver(code, photo=None, correction=False, info=""):
@@ -466,9 +471,11 @@ def deliver(code, photo=None, correction=False, info=""):
     notify_sound()
     print(("УТОЧНЕНИЕ: " if correction else "НАЙДЕН: ") + code + (f"  ({info})" if info else ""))
     title = "🔄 Уточнение:\n" if correction else ""
-    send_text(f"{title}`{code}`" + variants(code))
+    text = f"{title}`{code}`" + variants(code)
     if SEND_SCREENSHOT and photo is not None and not correction:
-        threading.Thread(target=send_photo, args=(photo.copy(),), daemon=True).start()
+        threading.Thread(target=send_code_with_photo, args=(photo.copy(), text), daemon=True).start()
+    else:
+        send_text(text)
 
 
 def send_unread(photo):
