@@ -836,52 +836,75 @@ def read_fast(ocr, frame):
 
 
 def glyph_boxes(img_bgr):
+    """Ищет 16 букв кода. Возвращает (рамки, маска) или (None, None)."""
     H = img_bgr.shape[0]
     hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
     gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
-    masks = [cv2.inRange(hsv, (5, 110, 140), (28, 255, 255)),
-             cv2.inRange(hsv, (95, 90, 90), (130, 255, 255)),
-             cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1],
-             cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)[1]]
-    for m in masks:
+    otsu = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[0]
+
+    def masks():
+        yield cv2.inRange(hsv, (5, 110, 140), (28, 255, 255))
+        yield cv2.inRange(hsv, (95, 90, 90), (130, 255, 255))
+        for add in (0, 25, 45):
+            yield ((gray > otsu + add) * 255).astype(np.uint8)
+        yield ((gray <= otsu) * 255).astype(np.uint8)
+
+    for m in masks():
         n, _, st, _ = cv2.connectedComponentsWithStats(m)
-        boxes = [tuple(int(v) for v in st[i][:4]) for i in range(1, n) if st[i][4] >= 15 and st[i][3] >= 0.25 * H]
+        boxes = [tuple(int(v) for v in st[i][:4]) for i in range(1, n) if st[i][4] >= 15 and st[i][3] >= 0.2 * H]
         if len(boxes) < 16:
             continue
         hmax = float(np.percentile([b[3] for b in boxes], 75))
         chars = sorted((b for b in boxes if 0.8 * hmax <= b[3] <= 1.35 * hmax), key=lambda b: b[0])
         if len(chars) == 16:
-            return chars
-    return None
+            return chars, m
+    return None, None
+
+
+def zero_or_o(img_bgr, mask, box):
+    """Возвращает (символ, уверены ли)."""
+    x, y, w, h = box
+    glyph = mask[y:y + h, x:x + w] > 0
+    center = glyph[int(h * 0.35):int(h * 0.65) + 1, int(w * 0.38):int(w * 0.62) + 1]
+    if center.size and center.mean() > 0.15:
+        return "0", True
+    color = np.median(img_bgr[y:y + h, x:x + w][glyph], axis=0).astype(np.uint8)
+    hue, sat, _ = cv2.cvtColor(color.reshape(1, 1, 3), cv2.COLOR_BGR2HSV)[0, 0]
+    ratio = w / h
+    border = 0.8 if (5 <= hue <= 28 and sat > 110) else 0.68
+    return ("O" if ratio >= border else "0"), abs(ratio - border) > 0.02
 
 
 def fix_zero_o(frame, bbox, code):
-    if code in resolved or ("0" not in code and "O" not in code):
+    """Различает 0 и O по форме буквы на картинке.
+    Если уверенности нет, variants() добавит кнопку со вторым вариантом."""
+    if "0" not in code and "O" not in code:
         return code
     try:
         H, W = frame.shape[:2]
         x1, y1, x2, y2 = (int(v) for v in bbox)
         crop = frame[max(0, y1):min(H, y2), max(0, x1):min(W, x2)]
-        chars = glyph_boxes(crop)
+        crop = cv2.resize(crop, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+        chars, mask = glyph_boxes(crop)
         raw = code.replace("-", "")
         if not chars or len(raw) != 16:
+            resolved.discard(code)
             return code
-        ref = [chars[i][2] for i, c in enumerate(raw) if c in "23456789"]
-        out = []
+        out, sure = list(raw), True
         for i, c in enumerate(raw):
             if c in "0O":
-                w, h = chars[i][2], chars[i][3]
-                if len(ref) >= 2:
-                    c = "O" if w >= 1.12 * float(np.median(ref)) else "0"
-                else:
-                    c = "O" if w / h >= 0.76 else "0"
-            out.append(c)
+                out[i], ok = zero_or_o(crop, mask, chars[i])
+                sure = sure and ok
         fixed = "-".join("".join(out[k:k + 4]) for k in range(0, 16, 4))
-        resolved.add(fixed)
+        if sure:
+            resolved.add(fixed)
+        else:
+            resolved.discard(fixed)
         if DEBUG and fixed != code:
             print(f"0/O: {code} -> {fixed}")
         return fixed
     except Exception as e:
+        resolved.discard(code)
         if DEBUG:
             print("fix_zero_o:", e)
         return code
