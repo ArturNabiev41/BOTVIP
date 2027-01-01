@@ -38,6 +38,8 @@ CPU_CORES = int(os.environ.get("CPU_CORES", "2"))
 
 DET_SIDE = 416
 FAST_ZONE = (0.215, 0.45, 0.825, 0.565)
+# быстрые зоны: плашка стрима и нижнее поле с купоном; новые места бот запоминает сам
+FAST_ZONES = [FAST_ZONE, (0.35, 0.578, 0.935, 0.646)]
 TRIGGER_FRAC = 0.0004
 PERIODIC = 30.0
 FAST_WINDOW = 12.0
@@ -856,9 +858,9 @@ def fix_chars(zone, code):
     return fixed
 
 
-def read_fast(ocr, frame):
+def read_zone(ocr, frame, area):
     H, W = frame.shape[:2]
-    l, t, r, b = FAST_ZONE
+    l, t, r, b = area
     x1, y1, x2, y2 = int(W * l), int(H * t), int(W * r), int(H * b)
     zone = frame[y1:y2, x1:x2]
     for mk in (None, blue_text):
@@ -873,6 +875,31 @@ def read_fast(ocr, frame):
         if code:
             return fix_chars(zone, code), (x1, y1, x2, y2)
     return None, None
+
+
+def read_fast(ocr, frame):
+    first = (None, None)
+    for area in list(FAST_ZONES):
+        code, bbox = read_zone(ocr, frame, area)
+        if code:
+            if not is_same_coupon(code):
+                return code, bbox
+            if first[0] is None:
+                first = (code, bbox)
+    return first
+
+
+def learn_zone(frame, bbox):
+    """Запоминает место найденного купона, чтобы в следующий раз читать его сразу."""
+    H, W = frame.shape[:2]
+    zone = (max(0.0, bbox[0] / W - 0.006), max(0.0, bbox[1] / H - 0.004),
+            min(1.0, bbox[2] / W + 0.006), min(1.0, bbox[3] / H + 0.004))
+    if zone[3] - zone[1] > 0.14:
+        return
+    if any(max(abs(a - b) for a, b in zip(zone, z)) < 0.025 for z in FAST_ZONES):
+        return
+    FAST_ZONES.append(zone)
+    del FAST_ZONES[2:-1]
 
 
 def glyph_boxes(img_bgr):
@@ -1159,7 +1186,9 @@ def main():
             cv2.imwrite("last_coupon.png", frame)
             H, W = frame.shape[:2]
             print("место кода: " + ", ".join(f"{v:.3f}" for v in
-                  (bbox[0] / W, bbox[1] / H, bbox[2] / W, bbox[3] / H)))
+                  (bbox[0] / W, bbox[1] / H, bbox[2] / W, bbox[3] / H))
+                  + f" (распознавание {t_scan:.2f} с)")
+            learn_zone(frame, bbox)
             sent_codes.append(code)
             cur = {"first": code, "counts": Counter({code: 1}),
                    "until": time.time() + REFINE, "fixed": False}
