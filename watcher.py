@@ -30,7 +30,7 @@ END_AFTER = 1800
 
 STREAM_URL = os.environ.get("STREAM_URL", "")
 QUALITY = "1080p60,1080p,720p60,720p,best"
-FPS = 4
+FPS = 8
 FRAME_W, FRAME_H = 1920, 1080
 CROP = (0.0, 0.0, 1.0, 1.0)
 
@@ -52,7 +52,7 @@ TG_LOG = True
 SCAN_LOG = True
 DEBUG = False
 USE_COLOR = False
-FULL_SCAN = 0.3
+FULL_SCAN = 0.05
 
 
 def limit_resources(cores=CPU_CORES):
@@ -412,12 +412,55 @@ def send_one(chat_id, method, data, files, label):
 pool = ThreadPoolExecutor(max_workers=32)
 
 
-def broadcast(method, data, files=None, label="", fallback=None):
+photo_pool = ThreadPoolExecutor(max_workers=8)
+
+
+def attach_photo(chat_id, message_id, markup, jpg, shared):
+    """Добавляет кадр в уже отправленное сообщение с кодом."""
+    def edit(media, files):
+        data = {"chat_id": chat_id, "message_id": message_id,
+                "media": json.dumps({"type": "photo", "media": media})}
+        if markup:
+            data["reply_markup"] = markup
+        for _ in range(3):
+            wait_slot()
+            try:
+                r = session.post(f"{API}/editMessageMedia", data=data, files=files, timeout=(5, 30))
+                if r.ok:
+                    return r
+                if r.status_code != 429:
+                    print(f"Telegram [ID {chat_id}]: фото не добавилось: {explain(r)[0]}")
+                    return None
+                pause_all(r.json()["parameters"]["retry_after"])
+            except Exception as e:
+                print(f"Telegram [ID {chat_id}]: фото не добавилось: {explain(exc=e)[0]}")
+        return None
+
+    with shared["lock"]:
+        if not shared.get("file_id"):
+            r = edit("attach://photo", {"photo": ("code.jpg", jpg)})
+            try:
+                shared["file_id"] = r.json()["result"]["photo"][-1]["file_id"]
+            except Exception:
+                pass
+            return
+    edit(shared["file_id"], None)
+
+
+def broadcast(method, data, files=None, label="", fallback=None, photo=None):
+    shared = {"lock": threading.Lock()}
+
     def work(cid, data, files):
         ok, fatal, r = send_one(cid, method, with_site(data), files, label)
         if not ok and not fatal and fallback:
             ok, _, _ = send_one(cid, "sendMessage", with_site({"text": fallback, "parse_mode": "Markdown"}),
                                 None, label + " (текстом)")
+        if ok and photo:
+            try:
+                photo_pool.submit(attach_photo, cid, r.json()["result"]["message_id"],
+                                  with_site(data).get("reply_markup"), photo, shared)
+            except Exception as e:
+                print("Фото не добавлено:", type(e).__name__)
         if not ok and label.startswith(("фото с кодом", "код текстом")):
             missed.setdefault(cid, Counter())[last_error.get(cid, "неизвестная ошибка")] += 1
         return r
@@ -451,12 +494,9 @@ def make_jpg(img, width=900):
 
 
 def send_code_with_photo(img, text):
-    jpg = make_jpg(img)
-    if not jpg:
-        send_text(text)
-        return
-    broadcast("sendPhoto", {"caption": text, "parse_mode": "Markdown"}, {"photo": ("code.jpg", jpg)},
-              label="фото с кодом", fallback=text)
+    # сначала мгновенно уходит код с кнопками, потом в то же сообщение добавляется кадр
+    broadcast("sendMessage", {"text": text, "parse_mode": "Markdown"}, label="код текстом",
+              photo=make_jpg(img))
 
 
 def deliver(code, photo=None, correction=False, info=""):
